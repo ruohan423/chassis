@@ -124,11 +124,6 @@ void GM3510_Receive(GM3510_TypeDef *Dst, const uint8_t *Data);
 void DM4310_Receive(DM4310_TypeDef *Dst, const uint8_t *Data);
 int16_t QuickCentering(uint16_t Mch, uint16_t Exp);
 
-#ifdef HAL_CAN_MODULE_ENABLED
-/* Data 为调用方持有的四路只读电流指令，仅在本次调用期间借用；函数返回前已完成 CAN 邮箱提交。 */
-HAL_StatusTypeDef MotorSend(CAN_HandleTypeDef *hcan, uint32_t StdId, const int16_t *Data);
-#endif
-
 #ifdef __cplusplus
 }
 #endif

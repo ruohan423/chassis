@@ -383,6 +383,8 @@ void usb_receive_process(uint32_t now_tick, uint32_t frame_timeout_ticks)
                 const bool valid = frame_header == USB_CONTROL_FRAME_HEADER
                     ? (receive_frame[offsetof(receive_cmd_t, eof)] == 0xA5U
                        && receive_frame[offsetof(receive_cmd_t, data.chassis_behavior)] <= USB_CHASSIS_BEHAVIOR_MAX
+                       && receive_frame[offsetof(receive_cmd_t, data.chassis_behavior)] != 5U
+                       && receive_frame[offsetof(receive_cmd_t, data.chassis_behavior)] != 6U
                        && receive_frame[offsetof(receive_cmd_t, data.pitch_cmd)] <= 1U
                        && receive_frame[offsetof(receive_cmd_t, data.gimabal_model)] <= 2U
                        && receive_frame[offsetof(receive_cmd_t, data.activate_energy)] <= 1U)

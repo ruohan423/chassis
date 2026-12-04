@@ -118,10 +118,6 @@ static const uint16_t crc16_table[256] = {
 judge_data_package_t judge_data;
 static uint8_t receive_buffer[JUDGE_FRAME_MAX_SIZE];
 static uint16_t received_length;
-static judge_received_command_t command_queue[JUDGE_COMMAND_QUEUE_DEPTH];
-static uint8_t command_head;
-static uint8_t command_count;
-static bool command_lost;
 static judge_tx_request_t tx_request;
 static bool tx_pending;
 
@@ -148,7 +144,7 @@ static uint16_t crc16(const uint8_t *data, uint16_t length)
 }
 
 
-static bool dispatch_command(uint16_t cmd_id, const uint8_t *data, uint16_t length, uint8_t sequence, uint32_t now_tick)
+static bool dispatch_command(uint16_t cmd_id, const uint8_t *data, uint16_t length, uint32_t now_tick)
 {
     for (uint16_t index = 0U; index < sizeof(commands) / sizeof(commands[0]); index++)
     {
@@ -170,26 +166,6 @@ static bool dispatch_command(uint16_t cmd_id, const uint8_t *data, uint16_t leng
         }
 
         const int32_t previous_lock = osKernelLock();
-        if (field->id == JUDGE_DATA_INTERACTION || field->id == JUDGE_DATA_MAP_COMMAND)
-        {
-            if (command_count == JUDGE_COMMAND_QUEUE_DEPTH)
-            {
-                command_lost = true;
-                if (previous_lock == 0)
-                {
-                    (void)osKernelUnlock();
-                }
-                return true;
-            }
-            judge_received_command_t *command = &command_queue[(command_head + command_count) % JUDGE_COMMAND_QUEUE_DEPTH];
-            command->cmd_id = cmd_id;
-            command->data_length = length;
-            command->sequence = sequence;
-            command->received_tick = now_tick;
-            memcpy(command->data, data, length);
-            command_count++;
-        }
-
         if (field->id == JUDGE_DATA_INTERACTION)
         {
             memset(&judge_data.interaction, 0, sizeof(judge_data.interaction));
@@ -235,7 +211,7 @@ bool judge_receive(const uint8_t *data, uint16_t length, uint32_t now_tick)
                 {
                     /* 分发同步复制载荷，不保留指针；完成后才能移动接收缓冲区。 */
                     if (dispatch_command((uint16_t)(receive_buffer[5] | ((uint16_t)receive_buffer[6] << 8)),
-                                         &receive_buffer[7], data_length, receive_buffer[3], now_tick))
+                                         &receive_buffer[7], data_length, now_tick))
                     {
                         has_valid_frame = true;
                     }
@@ -260,12 +236,6 @@ void judge_clear(void)
     received_length = 0U;
     const int32_t previous_lock = osKernelLock();
     memset(&judge_data, 0, sizeof(judge_data));
-    if (command_count != 0U)
-    {
-        command_lost = true;
-    }
-    command_head = 0U;
-    command_count = 0U;
     tx_pending = false;
     if (previous_lock == 0)
     {
@@ -275,31 +245,9 @@ void judge_clear(void)
 
 bool judge_data_is_fresh(const judge_data_package_t *data, judge_data_id_t id, uint32_t now_tick)
 {
-    const uint32_t timeout_ticks = (osKernelGetTickFreq() * JUDGE_LINK_TIMEOUT_MS + 999U) / 1000U;
+    /* 单项新鲜度窗口短于链路超时：单项过期只停止使用该项，链路超时才清空整包。 */
+    const uint32_t timeout_ticks = (osKernelGetTickFreq() * JUDGE_DATA_FRESH_TIMEOUT_MS + 999U) / 1000U;
     return (data->valid_mask & (1UL << id)) != 0U && now_tick - data->update_tick[id] < timeout_ticks;
-}
-
-judge_command_result_t judge_read_command(judge_received_command_t *command)
-{
-    judge_command_result_t result = JUDGE_COMMAND_EMPTY;
-    const int32_t previous_lock = osKernelLock();
-    if (command_lost)
-    {
-        command_lost = false;
-        result = JUDGE_COMMAND_LOST;
-    }
-    else if (command_count > 0U)
-    {
-        *command = command_queue[command_head];
-        command_head = (command_head + 1U) % JUDGE_COMMAND_QUEUE_DEPTH;
-        command_count--;
-        result = JUDGE_COMMAND_READY;
-    }
-    if (previous_lock == 0)
-    {
-        (void)osKernelUnlock();
-    }
-    return result;
 }
 
 void judge_send_interaction(uint16_t data_cmd_id, uint16_t receiver_id, const uint8_t *data, uint16_t length)

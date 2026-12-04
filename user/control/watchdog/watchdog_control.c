@@ -9,7 +9,7 @@
 #define IMU_WATCHDOG_TIMEOUT_MS    100U  /* 姿态任务活动指示超时，单位 ms；不代表底层每次采样均有效。 */
 #define NAV_WATCHDOG_TIMEOUT_MS    200U  /* 上位机导航指令超时，单位 ms；超时后 Chassis_Task 复位导航速度、目标朝向和行为请求。 */
 #define HOST_WATCHDOG_TIMEOUT_MS   200U  /* 上位机链路指示超时，单位 ms；仅驱动指示灯，不代替导航和云台指令各自的失效保护。 */
-/* 裁判链路超时直接取 judge.h 的 JUDGE_LINK_TIMEOUT_MS，与逐项新鲜度共用一个值。 */
+/* 裁判链路超时取 judge.h 的 JUDGE_LINK_TIMEOUT_MS（500 ms）；逐项新鲜度由 judge_data_is_fresh() 使用 JUDGE_DATA_FRESH_TIMEOUT_MS（300 ms），两者语义不同。 */
 
 _Static_assert(configTICK_RATE_HZ == 1000U, "软件看门狗的毫秒参数要求内核时钟为 1000 Hz");
 _Static_assert(WATCH_COUNT <= 32U, "看门狗喂狗位图最多容纳 32 个源");

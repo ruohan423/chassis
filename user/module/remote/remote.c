@@ -44,7 +44,7 @@ void remote_clear(void)
     rc_data.rc.ch1 = RC_STICK_OFFSET;
     rc_data.rc.ch2 = RC_STICK_OFFSET;
     rc_data.rc.ch3 = RC_STICK_OFFSET;
-    rc_data.rc.s1 = 2;
+    rc_data.rc.s1 = 1;
     rc_data.rc.s2 = 1;
     rc_data.dial.ch4 = RC_STICK_OFFSET;
 

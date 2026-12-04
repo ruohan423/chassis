@@ -5,7 +5,11 @@
 
 #include <math.h>
 
+#include "chassis_config.h"
 #include "chassis_port.h"
+#include "chassis_port_config.h"
+#include "chassis_power.h"
+#include "chassis_power_config.h"
 #include "pid.h"
 #include "qcp_solver.h"
 
@@ -28,10 +32,10 @@ typedef struct
  * 每个周期由模式表完整写入；各行为只采用自己用到的字段，其余字段填零。 */
 typedef struct
 {
-    float vx;         /* x 向平移请求，向前为正，单位 m/s；直控和爬坡在底盘坐标系，跟随云台在云台坐标系，其余行为在上电世界系 */
+    float vx;         /* x 向平移请求，向前为正，单位 m/s；直控在底盘坐标系，跟随云台在云台坐标系，其余行为在上电世界系 */
     float vy;         /* y 向平移请求，向左为正，单位 m/s；坐标系同 vx */
     float wz;         /* 自转请求，逆时针为正，单位 rad/s；仅直控和世界系直控采用 */
-    float target_yaw; /* 上电世界系下的目标朝向，单位 rad，与底盘 IMU 的 yaw 同一基准；仅两面对齐、单面对齐和爬坡采用 */
+    float target_yaw; /* 上电世界系下的目标朝向，单位 rad，与底盘 IMU 的 yaw 同一基准；仅单面对齐采用 */
 } chassis_request_t;
 
 volatile chassis_mode_t actChassis = CHASSIS_FREE;
@@ -41,11 +45,8 @@ static pid_calculator_t vy_pid;
 static pid_calculator_t wz_pid;
 static pid_calculator_t wheel_pid[CHASSIS_MOTOR_COUNT];
 static pid_calculator_t follow_pid;
-static float control_period_s;
 static uint32_t supercap_send_interval_cycles; /* 电容指令转发间隔，换算成控制周期数 */
 static uint32_t supercap_send_cycle;           /* 距上次电容指令转发已过的控制周期数 */
-static float virtual_buffer_j;         /* 虚拟缓冲能量 J */
-static float expected_power_w;         /* 上一周期期望的功率上限 W，作为虚拟缓冲能量的积分基准 */
 static bool spin_forward = true;       /* 小陀螺方向，真为逆时针 */
 static uint32_t spin_stuck_cycles;     /* 小陀螺低速已持续的周期数 */
 static uint32_t spin_cooldown_cycles;  /* 换向后剩余的检测冷却周期数 */
@@ -56,11 +57,9 @@ static void reset_control(void);
 static void update_spin_watchdog(chassis_behavior_t behavior, const chassis_feedback_t *feedback);
 static void resolve_target(chassis_mode_t mode, const chassis_command_t *command,
                            const chassis_feedback_t *feedback, chassis_velocity_t *target);
-static float update_power_limit(bool power_unlimited, bool boost, const chassis_feedback_t *feedback);
 
 bool chassis_init(float period_s)
 {
-    control_period_s = period_s;
     supercap_send_interval_cycles = (uint32_t)(CHASSIS_SUPERCAP_SEND_PERIOD_MS / (period_s * 1000.0f) + 0.5f);
     if (supercap_send_interval_cycles < 1U)
     {
@@ -79,6 +78,7 @@ bool chassis_init(float period_s)
     follow_pid.output_min = -CHASSIS_MAX_ANGULAR_RAD_S;
     follow_pid.output_max = CHASSIS_MAX_ANGULAR_RAD_S;
 
+    chassis_power_init(period_s);
     reset_control();
     return chassis_port_init();
 }
@@ -98,27 +98,30 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
 
     const chassis_mode_t mode = actChassis;
     const bool power_unlimited = mode == CHASSIS_FREE_UNLIMITED || mode == CHASSIS_FOLLOW_UNLIMITED|| mode == CHASSIS_SPIN_UNLIMITED;
+    int16_t wheel_torque_current[CHASSIS_MOTOR_COUNT];
     bool motors_online = true;
 
     for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
     {
         wheel_speed[i] = chassis_motors[i].speed_rad_s;
+        wheel_torque_current[i] = chassis_motors[i].torque_current;
         if (!chassis_motor_is_online(&chassis_motors[i]))
         {
             motors_online = false;
         }
     }
-    chassis_port_read_feedback(tick, &feedback);
+    chassis_port_read_feedback(tick, mode == CHASSIS_AUTO && command->nav_online, &feedback);
 
-    /* 电容指令按转发间隔把裁判功率上限和缓冲能量交给电容板，充电由电容板自行闭环；
-     * 裁判离线时上限按 100 W、缓冲能量按 0 转发，电容板据此自行处置。 */
+    /* 电容指令按转发间隔把裁判功率上限和缓冲能量交给电容板，充电由电容板自行闭环。
+     * 电容使能不依赖裁判，只由电容在线且无错误决定；裁判离线时上限按离线基础上限、缓冲能量按 0 转发。 */
     if (++supercap_send_cycle >= supercap_send_interval_cycles)
     {
         supercap_send_cycle = 0U;
         chassis_port_send_supercap(
-            feedback.referee_online ? (uint16_t)feedback.power_limit_w : 100U,
+            feedback.referee_online ? (uint16_t)feedback.power_limit_w : (uint16_t)CHASSIS_POWER_OFFLINE_LIMIT_W,
             feedback.referee_online ? (uint16_t)feedback.buffer_energy_j : 0U,
-            feedback.supercap_output_enabled);
+            feedback.supercap_online,
+            feedback.supercap_enabled);
     }
 
     /* 底盘速度由四轮共同解算，任一轮无反馈时估计失效，四轮一起停止。 */
@@ -136,10 +139,9 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
         reset_control();
         return chassis_port_send();
     }
-    /* boost 自动持续触发：受功率约束的模式请求额外放电；裁判反馈、电容在线与电量由 update_power_limit 内部判定。
-     * 停止态在此前已提前返回，不会走到这里。 */
-    const bool boost_requested = !power_unlimited;
-    const float power_limit_w = update_power_limit(power_unlimited, boost_requested, &feedback);
+    /* 功率预算：受功率约束模式自动请求 boost，具体放开比例、缓冲积分与电容离线估算由 chassis_power 负责。 */
+    const float power_limit_w = chassis_power_update_limit(power_unlimited, !power_unlimited, &feedback,
+                                                           wheel_speed, wheel_torque_current);
 
     /* 由轮速解算底盘实际速度。 */
     const float measured_vx = (-wheel_speed[0] - wheel_speed[1] + wheel_speed[2] + wheel_speed[3]) * VELOCITY_SCALE;
@@ -193,37 +195,26 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
                                          friction_torque, power_coeffs, &qcp_workspace);
     const float solved_spin_torque = solved.y * spin_sign;
 
-    chassis_motors[0].output = (lf_ratio * solved.x + solved_spin_torque + wheel_torque[0]) * CHASSIS_MOTOR_RAW_PER_NM;
-    chassis_motors[1].output = (lb_ratio * solved.x + solved_spin_torque + wheel_torque[1]) * CHASSIS_MOTOR_RAW_PER_NM;
-    chassis_motors[2].output = (-lf_ratio * solved.x + solved_spin_torque + wheel_torque[2]) * CHASSIS_MOTOR_RAW_PER_NM;
-    chassis_motors[3].output = (-lb_ratio * solved.x + solved_spin_torque + wheel_torque[3]) * CHASSIS_MOTOR_RAW_PER_NM;
+    float wheel_output[CHASSIS_MOTOR_COUNT] = {
+        (lf_ratio * solved.x + solved_spin_torque + wheel_torque[0]) * CHASSIS_MOTOR_RAW_PER_NM,
+        (lb_ratio * solved.x + solved_spin_torque + wheel_torque[1]) * CHASSIS_MOTOR_RAW_PER_NM,
+        (-lf_ratio * solved.x + solved_spin_torque + wheel_torque[2]) * CHASSIS_MOTOR_RAW_PER_NM,
+        (-lb_ratio * solved.x + solved_spin_torque + wheel_torque[3]) * CHASSIS_MOTOR_RAW_PER_NM,
+    };
 
-    /* 不限功率子模式的硬件保护。电源：上面的功率约束已换成供电功率上限；
-     * 电机：单轮电流上限随最热电机的反馈温度线性压低，到截止温度为零；
-     * 电调与电流：最大的单轮指令超过该上限时四轮同比例缩小，保持合力方向。
-     * 受功率约束的模式维持原有输出，只由 port 层逐轮限幅。 */
+    /* 不限功率子模式的硬件保护：按最热电机温度压低单轮电流上限，超限时四轮同比例缩小保持合力方向。 */
     if (power_unlimited)
     {
-        float peak_output = 0.0f;
-        uint8_t peak_temperature_c = 0U;
+        uint8_t wheel_temperature_c[CHASSIS_MOTOR_COUNT];
         for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
         {
-            peak_output = fmaxf(peak_output, fabsf(chassis_motors[i].output));
-            if (chassis_motors[i].temperature_c > peak_temperature_c)
-            {
-                peak_temperature_c = chassis_motors[i].temperature_c;
-            }
+            wheel_temperature_c[i] = chassis_motors[i].temperature_c;
         }
-        const float output_limit = CHASSIS_MOTOR_OUTPUT_LIMIT
-            * float_constrain((CHASSIS_MOTOR_TEMP_CUTOFF_C - (float)peak_temperature_c)
-                              / (CHASSIS_MOTOR_TEMP_CUTOFF_C - CHASSIS_MOTOR_TEMP_DERATE_START_C), 0.0f, 1.0f);
-        if (peak_output > output_limit)
-        {
-            for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
-            {
-                chassis_motors[i].output *= output_limit / peak_output;
-            }
-        }
+        chassis_power_apply_protection(wheel_output, wheel_temperature_c);
+    }
+    for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
+    {
+        chassis_motors[i].output = wheel_output[i];
     }
 
     if (!chassis_port_send())
@@ -248,8 +239,7 @@ static void reset_control(void)
     }
     spin_stuck_cycles = 0U;
     spin_cooldown_cycles = 0U;
-    virtual_buffer_j = CHASSIS_POWER_BUFFER_LIMIT_J;
-    expected_power_w = 0.0f;
+    chassis_power_reset();
 }
 
 /* 小陀螺卡死换向：实测 yaw 角速度持续远低于目标自转时反转方向，换向后的冷却期内不再检测。 */
@@ -305,21 +295,11 @@ static void resolve_target(chassis_mode_t mode, const chassis_command_t *command
         break;
 
     case CHASSIS_AUTO:
-        /* 全自动：隔离摇杆，下面三种情形互斥。 */
-        if (isfinite(command->climb_direction) && isfinite(command->climb_speed))
+        /* 全自动：隔离摇杆，仅采用在线上位机指定的子行为。 */
+        if (command->nav_online)
         {
-            /* 爬坡输入有效：爬坡，请求取爬坡输入；优先于上位机子行为，上位机离线时同样生效。
-             * 爬坡速度以底盘正向为正向：上坡为正前进，下坡为负倒车。 */
-            behavior = CHASSIS_BEHAVIOR_CLIMB;
-            request.vx = command->climb_speed;
-            request.vy = 0.0f;
-            request.wz = 0.0f;
-            request.target_yaw = command->climb_direction;
-        }
-        else if (command->nav_online)
-        {
-            /* 上位机在线：上位机指定的子行为，请求取上位机速度和目标朝向；指定爬坡而爬坡输入无效时退回直控。 */
-            behavior = command->nav_behavior == CHASSIS_BEHAVIOR_CLIMB ? CHASSIS_BEHAVIOR_DIRECT : command->nav_behavior;
+            /* 上位机在线：上位机指定的子行为，请求取上位机速度和目标朝向。 */
+            behavior = command->nav_behavior;
             request.vx = command->nav_vx;
             request.vy = command->nav_vy;
             request.wz = command->nav_wz;
@@ -383,9 +363,11 @@ static void resolve_target(chassis_mode_t mode, const chassis_command_t *command
         break;
     }
 
-    /* 上电世界系基准：除直控和跟随云台外，各行为的平移换算或朝向对齐都以底盘 IMU 的 yaw 为基准；
-     * IMU 数据无效时没有基准，按停止处理，数据恢复后自动继续。 */
-    if (!feedback->imu_valid && behavior != CHASSIS_BEHAVIOR_DIRECT && behavior != CHASSIS_BEHAVIOR_GIMBAL_FOLLOW)
+    /* 坐标系基准门控：除停止、直控和跟随云台外，其余行为依赖航向基准；
+     * 遥控模式使用底盘本地 IMU 系（只受 imu_valid 约束），全自动模式世界系行为还须完成 W 系对齐。 */
+    if (behavior != CHASSIS_BEHAVIOR_STOP && behavior != CHASSIS_BEHAVIOR_DIRECT
+        && behavior != CHASSIS_BEHAVIOR_GIMBAL_FOLLOW
+        && (!feedback->imu_valid || (mode == CHASSIS_AUTO && !feedback->heading_aligned)))
     {
         behavior = CHASSIS_BEHAVIOR_STOP;
     }
@@ -448,32 +430,6 @@ static void resolve_target(chassis_mode_t mode, const chassis_command_t *command
         break;
     }
 
-    case CHASSIS_BEHAVIOR_ALIGNMENT:
-    {
-        /* 四面对齐：平移请求在上电世界系；自转由角度环把底盘 x、y 轴中离平移方向最近的一条转向平移方向。 */
-        const float cos_yaw = cosf(feedback->chassis_yaw);
-        const float sin_yaw = sinf(feedback->chassis_yaw);
-        target->vx = cos_yaw * request.vx + sin_yaw * request.vy;
-        target->vy = -sin_yaw * request.vx + cos_yaw * request.vy;
-        /* 平移方向到底盘 x 轴、y 轴的有符号夹角，取绝对值较小者；无平移时两者均为 0，不自转。 */
-        const float angle_x = atan2f(-target->vx * target->vy, target->vx * target->vx);
-        const float angle_y = atan2f(target->vx * target->vy, target->vy * target->vy);
-        target->wz = pid_calculator_update(&follow_pid, -(fabsf(angle_x) < fabsf(angle_y) ? angle_x : angle_y));
-        break;
-    }
-
-    case CHASSIS_BEHAVIOR_STEP_DOWN:
-    {
-        /* 两面对齐：平移请求在上电世界系；自转由角度环让底盘正前方或正后方中较近的一面转向目标朝向，
-         * 角误差按 π 周期折算到 -π/2～π/2。 */
-        const float cos_yaw = cosf(feedback->chassis_yaw);
-        const float sin_yaw = sinf(feedback->chassis_yaw);
-        target->vx = cos_yaw * request.vx + sin_yaw * request.vy;
-        target->vy = -sin_yaw * request.vx + cos_yaw * request.vy;
-        target->wz = pid_calculator_update(&follow_pid, remainderf(request.target_yaw - feedback->chassis_yaw, TWO_PI / 2.0f));
-        break;
-    }
-
     case CHASSIS_BEHAVIOR_LAUNCH_RAMP:
     {
         /* 单面对齐：平移请求在上电世界系；自转由角度环让底盘正前方转向目标朝向，
@@ -514,19 +470,9 @@ static void resolve_target(chassis_mode_t mode, const chassis_command_t *command
         break;
     }
 
-    case CHASSIS_BEHAVIOR_CLIMB:
-    {
-        /* 爬坡：平移请求已在底盘坐标系，直接采用；自转由角度环让底盘正前方转向爬坡朝向，
-         * 角误差按 2π 周期折算到 -π～π。 */
-        target->vx = request.vx;
-        target->vy = request.vy;
-        target->wz = pid_calculator_update(&follow_pid, remainderf(request.target_yaw - feedback->chassis_yaw, TWO_PI));
-        break;
-    }
     }
 
-    /* 平移限幅：合速度超过上限时两轴等比例缩小，保持方向。爬坡速度由爬坡输入给定，不在此限幅。 */
-    if (behavior != CHASSIS_BEHAVIOR_CLIMB)
+    /* 平移限幅：合速度超过上限时两轴等比例缩小，保持方向。 */
     {
         const float speed = hypotf(target->vx, target->vy);
         if (speed > CHASSIS_MAX_TRANSLATION_MPS)
@@ -535,44 +481,4 @@ static void resolve_target(chassis_mode_t mode, const chassis_command_t *command
             target->vy *= CHASSIS_MAX_TRANSLATION_MPS / speed;
         }
     }
-}
-
-/* 功率预算：裁判上限叠加 boost 后按电容电压折减，再加额外功率并按虚拟缓冲能量比例折减，
- * 返回本周期底盘可用功率 W。power_unlimited 为真时返回供电功率上限，虚拟缓冲能量仍照常积分，
- * 切回受约束模式时预算连续。 */
-static float update_power_limit(bool power_unlimited, bool boost, const chassis_feedback_t *feedback)
-{
-    if (!feedback->referee_online)
-    {
-        /* 裁判离线时缓冲能量未知，使用固定保守上限，不叠加额外功率。 */
-        virtual_buffer_j = CHASSIS_POWER_BUFFER_LIMIT_J;
-        expected_power_w = CHASSIS_POWER_OFFLINE_LIMIT_W;
-        return power_unlimited ? CHASSIS_SUPPLY_POWER_LIMIT_W : CHASSIS_POWER_OFFLINE_LIMIT_W;
-    }
-
-    /* 电容离线时没有实测功率，不积分：虚拟缓冲先回到上限，再由下面的限幅跟随裁判缓冲能量，
-     * 裁判缓冲恢复后预算随之恢复。 */
-    if (feedback->supercap_online)
-    {
-        virtual_buffer_j += control_period_s * (expected_power_w - feedback->chassis_power_w);
-    }
-    else
-    {
-        virtual_buffer_j = CHASSIS_POWER_BUFFER_LIMIT_J;
-    }
-    virtual_buffer_j = float_constrain(virtual_buffer_j, 0.0f,
-                                       fminf(feedback->buffer_energy_j, CHASSIS_POWER_BUFFER_LIMIT_J));
-
-    /* boost：有请求且电容允许放电（在线且无错误）时，额外功率随电量在起始与全开阈值之间线性放开，电量不足时回落为裁判上限。 */
-    float power_limit_w = feedback->power_limit_w;
-    if (boost && feedback->supercap_enabled)
-    {
-        power_limit_w += CHASSIS_POWER_BOOST_EXCESS_W
-            * float_constrain(((float)feedback->cap_energy - (float)CHASSIS_SUPERCAP_BOOST_START_ENERGY)
-                              / (float)(CHASSIS_SUPERCAP_BOOST_FULL_ENERGY - CHASSIS_SUPERCAP_BOOST_START_ENERGY), 0.0f, 1.0f);
-    }
-    expected_power_w = power_limit_w;
-
-    return power_unlimited ? CHASSIS_SUPPLY_POWER_LIMIT_W
-        : (power_limit_w + CHASSIS_POWER_EXCESS_W) * virtual_buffer_j / CHASSIS_POWER_BUFFER_LIMIT_J;
 }

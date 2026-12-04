@@ -17,6 +17,20 @@
 
 static void receive_motor_feedback(CAN_HandleTypeDef *handle, const user_can_frame_t *frame);
 
+static HAL_StatusTypeDef send_motor_command(const int16_t command[4])
+{
+    uint8_t frame[USER_CAN_DATA_LENGTH];
+
+    for (uint32_t i = 0U; i < 4U; i++)
+    {
+        const uint16_t value = (uint16_t)command[i];
+        frame[i * 2U] = (uint8_t)(value >> 8U);
+        frame[i * 2U + 1U] = (uint8_t)value;
+    }
+
+    return user_can_send(motor_config.can_handle, motor_config.command_id, frame, sizeof(frame));
+}
+
 volatile test_config_t motor_config = {
     .can_handle = &hcan1,
     .feedback_id = 0x201U,
@@ -100,13 +114,13 @@ HAL_StatusTypeDef MotorTest_Work(void)
         command[0] = (int16_t)float_rounding(current_reference);
     }
 
-    return MotorSend(motor_config.can_handle, motor_config.command_id, command);
+    return send_motor_command(command);
 }
 
 HAL_StatusTypeDef MotorTest_Stop(void)
 {
     int16_t command[4] = {0};
-    return MotorSend(motor_config.can_handle, motor_config.command_id, command);
+    return send_motor_command(command);
 }
 
 static void receive_motor_feedback(CAN_HandleTypeDef *handle, const user_can_frame_t *frame)

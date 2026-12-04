@@ -1,10 +1,11 @@
 /* CubeMX 创建说明：由 CubeMX 创建 uartcom_task 常驻线程和 UartComSem 二值信号量。
  * 线程入口 UartCom_Task，优先级 osPriorityLow，栈 512 字节；CMSIS-RTOS2 stack_size 单位为字节。
  * UartComSem 最大值 1、初值 0，句柄 UartComSemHandle；USART1 RX Circular DMA、TX Normal DMA，中断优先级 5。
- * USB 通信源码保留；当前调度配置使用本任务处理 USART1 收发。
+ * USB 通信仅保留在 user/test，不进入正式目标；本任务负责正式 USART1 收发。
  */
 #include "uartcom_task.h"
 
+#include "cancom_task.h"
 #include "cmsis_os2.h"
 #include "uart_commun.h"
 #include "watchdog_control.h"
@@ -35,14 +36,20 @@ void UartCom_Task(void *argument)
         const uint32_t now_tick = osKernelGetTickCount();
         if (!uart_started || host_uart_rx.error_pending)
         {
+            /* 仅 RX 错误或启动失败进入这里；TX DMA 错误不置 error_pending，由发送侧的 gState/50 ms 超时恢复。 */
             uart_commun_reset();
             uart_started = uart_rx_start(&host_uart_rx);
         }
         else
         {
-            if (uart_receive_process(now_tick, frame_timeout_ticks))
+            bool radar_received;
+            if (uart_receive_process(now_tick, frame_timeout_ticks, &radar_received))
             {
                 watchdog_control_feed(WATCH_HOST);
+            }
+            if (radar_received)
+            {
+                CanCom_TaskNotifyRadarFrame();
             }
         }
 

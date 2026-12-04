@@ -90,22 +90,27 @@ add_executable(${CMAKE_PROJECT_NAME}
         user/algorithm/rls/rls.h
         user/algorithm/qcp/qcp_solver.c
         user/algorithm/qcp/qcp_solver.h
+        user/algorithm/angle/angle.c
+        user/algorithm/angle/angle.h
         user/control/chassis/chassis.c
         user/control/chassis/chassis.h
         user/control/chassis/chassis_config.h
         user/control/chassis/chassis_port.c
         user/control/chassis/chassis_port.h
+        user/control/chassis/chassis_port_config.h
+        user/control/chassis/chassis_power.c
+        user/control/chassis/chassis_power.h
+        user/control/chassis/chassis_power_config.h
+        user/control/heading/world_heading.c
+        user/control/heading/world_heading.h
+        user/control/heading/world_heading_config.h
         user/task/remote_task/remote_task.h
         user/task/ins_task/ins_task.h
         user/task/chassis_task/chassis_task.h
-        user/test/usb_commun.c
-        user/test/usb_commun.h
         user/control/commun/uart_commun.c
         user/control/commun/uart_commun.h
         user/control/commun/can_commun.c
         user/control/commun/can_commun.h
-        user/test/usbcom_task.c
-        user/test/usbcom_task.h
         user/task/commun_task/uartcom_task.c
         user/task/commun_task/uartcom_task.h
         user/task/commun_task/cancom_task.c
@@ -162,10 +167,12 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         ${CMAKE_SOURCE_DIR}/user/task/test
         ${CMAKE_SOURCE_DIR}/user/test
         ${CMAKE_SOURCE_DIR}/user/control/chassis
+        ${CMAKE_SOURCE_DIR}/user/control/heading
         ${CMAKE_SOURCE_DIR}/user/control/heater
         ${CMAKE_SOURCE_DIR}/user/algorithm/ramp
         ${CMAKE_SOURCE_DIR}/user/algorithm/rls
         ${CMAKE_SOURCE_DIR}/user/algorithm/qcp
+        ${CMAKE_SOURCE_DIR}/user/algorithm/angle
         ${CMAKE_SOURCE_DIR}/user/module/judge
         ${CMAKE_SOURCE_DIR}/user/module/supercapacitor
     # Add user defined include paths

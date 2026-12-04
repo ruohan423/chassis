@@ -12,11 +12,15 @@
 #include "remote.h"
 #include "uart_commun.h"
 #include "watchdog_control.h"
+#include "world_heading.h"
 
-#define CHASSIS_TASK_PERIOD_MS     2U    /* 底盘控制周期，单位 ms；PID 按该周期累加，修改后须重新换算 ki、kd，并同时用于功率预算积分。 */
-#define CHASSIS_START_RETRY_MS     100U  /* 总线初始化或发送失败后的重试间隔，单位 ms。 */
+#define CHASSIS_TASK_PERIOD_MS     2U      /* 底盘控制周期，单位 ms；PID 按该周期累加，修改后须重新换算 ki、kd，并同时用于功率预算积分。 */
+#define CHASSIS_START_RETRY_MS     100U    /* 总线初始化或发送失败后的重试间隔，单位 ms。 */
+#define CHASSIS_STICK_X_DIRECTION  1.0f    /* 前后摇杆方向，取 +1 或 -1，正值向前，待实车核对。 */
+#define CHASSIS_STICK_Y_DIRECTION  (-1.0f) /* 左右摇杆方向，取 +1 或 -1，正值向左，待实车核对。 */
+#define CHASSIS_STICK_FULL_SCALE   660.0f  /* 去中位后的满偏原始量，须大于零，按实际行程核对。 */
 
-_Static_assert(UART_CHASSIS_BEHAVIOR_MAX == CHASSIS_BEHAVIOR_CLIMB, "UART 控制帧行为编号上限须等于 chassis_behavior_t 的最后一项");
+_Static_assert(UART_CHASSIS_BEHAVIOR_MAX == CHASSIS_BEHAVIOR_GIMBAL_FOLLOW, "UART 控制帧行为编号上限须等于 chassis_behavior_t 的最后一项");
 
 void Chassis_Task(void *argument)
 {
@@ -26,11 +30,8 @@ void Chassis_Task(void *argument)
     const uint32_t period_ticks = (tick_freq * CHASSIS_TASK_PERIOD_MS + 999U) / 1000U;
     const uint32_t retry_ticks = (tick_freq * CHASSIS_START_RETRY_MS + 999U) / 1000U;
     const float period_s = (float)period_ticks / (float)tick_freq;
-    /* 爬坡控制器未接入，两个爬坡输入保持 NAN 表示未激活。 */
     static chassis_command_t command = {
         .nav_behavior = CHASSIS_BEHAVIOR_DIRECT,
-        .climb_direction = NAN,
-        .climb_speed = NAN,
     };
     static uart_receive_cmd_t host_command;
     bool chassis_ready = chassis_init(period_s);
@@ -40,6 +41,7 @@ void Chassis_Task(void *argument)
     {
         if (!chassis_ready)
         {
+            world_heading_set_nav_online(false);
             osDelay(retry_ticks);
             chassis_ready = chassis_init(period_s);
             next_tick = osKernelGetTickCount();
@@ -70,6 +72,7 @@ void Chassis_Task(void *argument)
             command.nav_behavior = CHASSIS_BEHAVIOR_DIRECT;
             command.nav_online = false;
         }
+        world_heading_set_nav_online(command.nav_online);
 
         /* 遥控器任务写入摇杆数据，这里只在调度锁内复制三个通道；未获得保护时按摇杆回中处理。 */
         int16_t stick_x = 0;

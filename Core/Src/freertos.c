@@ -79,7 +79,7 @@ const osThreadAttr_t judge_task_attributes = {
 osThreadId_t chassis_taskHandle;
 const osThreadAttr_t chassis_task_attributes = {
   .name = "chassis_task",
-  .stack_size = 256 * 4,
+  .stack_size = 512 * 4,
   .priority = (osPriority_t) osPriorityAboveNormal,
 };
 /* Definitions for cancom_task */
@@ -87,7 +87,7 @@ osThreadId_t cancom_taskHandle;
 const osThreadAttr_t cancom_task_attributes = {
   .name = "cancom_task",
   .stack_size = 128 * 4,
-  .priority = (osPriority_t) osPriorityLow,
+  .priority = (osPriority_t) osPriorityNormal,
 };
 /* Definitions for uartcom_task */
 osThreadId_t uartcom_taskHandle;
@@ -125,7 +125,6 @@ void Chassis_Task(void *argument);
 void CanCom_Task(void *argument);
 void UartCom_Task(void *argument);
 
-extern void MX_USB_DEVICE_Init(void);
 void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
 
 /**
@@ -205,8 +204,6 @@ void MX_FREERTOS_Init(void) {
 /* USER CODE END Header_INS_Task */
 __weak void INS_Task(void *argument)
 {
-  /* init code for USB_DEVICE */
-  MX_USB_DEVICE_Init();
   /* USER CODE BEGIN INS_Task */
   /* Infinite loop */
   for(;;)

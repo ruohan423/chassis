@@ -132,33 +132,6 @@ void DM4310_Receive(DM4310_TypeDef *Dst, const uint8_t *Data)
     Dst->LsatAngle = Dst->MchanicalAngle;
 }
 
-#ifdef HAL_CAN_MODULE_ENABLED
-HAL_StatusTypeDef MotorSend(CAN_HandleTypeDef *hcan, uint32_t StdId, const int16_t *Data)
-{
-    uint8_t tx_data[8];
-    uint32_t tx_mailbox;
-    CAN_TxHeaderTypeDef tx_header = {
-        .StdId = StdId,
-        .ExtId = 0U,
-        .IDE = CAN_ID_STD,
-        .RTR = CAN_RTR_DATA,
-        .DLC = 8U,
-        .TransmitGlobalTime = DISABLE,
-    };
-
-    if (hcan == NULL || Data == NULL || StdId > 0x7FFU){return HAL_ERROR;}
-    if (HAL_CAN_GetTxMailboxesFreeLevel(hcan) == 0U){return HAL_BUSY;}
-
-    for (uint8_t index = 0U; index < 4U; index++)
-    {
-        tx_data[index * 2U] = (uint8_t)(Data[index] >> 8);
-        tx_data[index * 2U + 1U] = (uint8_t)Data[index];
-    }
-
-    return HAL_CAN_AddTxMessage(hcan, &tx_header, tx_data, &tx_mailbox);
-}
-#endif
-
 int16_t QuickCentering(uint16_t Mch, uint16_t Exp)
 {
     uint16_t Exp_ = (uint16_t)((Exp + 4095U) % 8192U);

@@ -4,8 +4,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "chassis_config.h"
-
 /* 底盘模式：由遥控器拨杆唯一决定。s2 决定功率约束，s1 决定子模式：
  * s2=2 停止；s2=3 受功率上限约束；s2=1 不受功率上限约束，只保留电机、电调、电源和电流的硬件保护。
  * 遥控器子模式只取摇杆并各固定一种行为；全自动只取上位机指令，两种来源不叠加。 */
@@ -26,8 +24,8 @@ typedef enum
  * 上电世界系：姿态解算启动时刻的底盘坐标系，此后固定不动；底盘在其中的朝向即底盘 IMU 的实时 yaw
  * （chassis_feedback_t 的 chassis_yaw）。平移在上电世界系的行为每周期按该 yaw 转到底盘坐标系，
  * 目标朝向与该 yaw 同一基准；IMU 数据无效时这些行为按停止处理。
- * 枚举值即上位机控制帧 chassis_behavior 字段的行为编号：已分配的值不得改动，
- * 新增行为接在末尾并同步 usb_commun.h 的 USB_CHASSIS_BEHAVIOR_MAX。 */
+ * 枚举值即上位机控制帧 chassis_behavior 字段的行为编号；新增行为接在末尾并同步
+ * uart_commun.h 的 UART_CHASSIS_BEHAVIOR_MAX。 */
 typedef enum
 {
     CHASSIS_BEHAVIOR_STOP = 0,          /* 停止：平移与自转目标均为零；全自动下链路离线时使用 */
@@ -35,18 +33,16 @@ typedef enum
     CHASSIS_BEHAVIOR_TRANSLATE = 2,     /* 世界系直控：x、y 平移在上电世界系，自转直接取请求的角速度；导航以世界系下发 x、y、w 时使用 */
     CHASSIS_BEHAVIOR_SPIN_SLOW = 3,     /* 慢速小陀螺：x、y 平移在上电世界系，自转为角速度上限的 CHASSIS_SPIN_SLOW_RATIO */
     CHASSIS_BEHAVIOR_SPIN_FAST = 4,     /* 快速小陀螺：x、y 平移在上电世界系，自转为角速度上限的 CHASSIS_SPIN_FAST_RATIO */
-    CHASSIS_BEHAVIOR_ALIGNMENT = 5,     /* 四面对齐：x、y 平移在上电世界系，自转使底盘 x、y 轴中最近的一条对齐平移方向；对应 RMCS ALIGNMENT、ALIGNMENT_POWERED */
-    CHASSIS_BEHAVIOR_STEP_DOWN = 6,     /* 两面对齐：x、y 平移在上电世界系，自转使底盘正前方或正后方中最近的一面对齐目标朝向；对应 RMCS STEP_DOWN */
+    /* 编号 5、6 保留，不再支持 ALIGNMENT、STEP_DOWN，避免改变既有协议编号。 */
     CHASSIS_BEHAVIOR_LAUNCH_RAMP = 7,   /* 单面对齐：x、y 平移在上电世界系，自转使底盘正前方对齐目标朝向；对应 RMCS LAUNCH_RAMP */
     CHASSIS_BEHAVIOR_GIMBAL_FOLLOW = 8, /* 跟随云台：x、y 平移在云台坐标系，自转使底盘正前方对齐云台；唯一使用云台坐标系的行为 */
-    CHASSIS_BEHAVIOR_CLIMB = 9,         /* 爬坡：沿底盘正向按爬坡速度平移，自转使底盘正前方对齐爬坡朝向；仅全自动下爬坡输入有效时进入 */
 } chassis_behavior_t;
 
 /* 唯一写入者为遥控器任务；初始为受功率约束的自由控制，停止态只能经遥控器复位流程退出。 */
 extern volatile chassis_mode_t actChassis;
 
 /* 任务每周期提供的控制输入。无来源的字段按安全的默认值填写，不伪造数据。
- * stick_* 只在遥控器子模式采用，nav_* 和 climb_* 只在 CHASSIS_AUTO 采用。 */
+ * stick_* 只在遥控器子模式采用，nav_* 只在 CHASSIS_AUTO 采用。 */
 typedef struct
 {
     float stick_x;                   /* 摇杆 ch3 换算量，x 向，向前为正，范围 -1～1；自由控制在底盘坐标系，小陀螺在上电世界系，跟随云台在云台坐标系 */
@@ -56,10 +52,8 @@ typedef struct
     float nav_vx;                    /* 上位机 x 向速度，向前为正，单位 m/s；直控时在底盘坐标系，跟随云台时在云台坐标系，其余子行为在上电世界系 */
     float nav_vy;                    /* 上位机 y 向速度，向左为正，单位 m/s；坐标系同 nav_vx */
     float nav_wz;                    /* 上位机自转角速度，逆时针为正，单位 rad/s；仅直控和世界系直控使用 */
-    float nav_target_yaw;            /* 上位机目标朝向，上电世界系，与底盘 IMU 的 yaw 同一基准，单位 rad；仅两面对齐、单面对齐使用 */
+    float nav_target_yaw;            /* 上位机目标朝向，上电世界系，与底盘 IMU 的 yaw 同一基准，单位 rad；仅单面对齐使用 */
     chassis_behavior_t nav_behavior; /* 上位机指定的全自动子行为，nav_online 为真时生效 */
-    float climb_direction;           /* 爬坡朝向，上电世界系，与底盘 IMU 的 yaw 同一基准，单位 rad；爬坡控制器未接入时填 NAN 表示未激活 */
-    float climb_speed;               /* 爬坡平移速度，单位 m/s，底盘正向为正；未接入时填 NAN */
 } chassis_command_t;
 
 /* 给任务提供的底盘接口，控制链路移植自 RMCS-main 全向轮底盘：

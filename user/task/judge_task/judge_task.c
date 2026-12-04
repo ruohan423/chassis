@@ -16,6 +16,7 @@
 #define JUDGE_SEMAPHORE_WAIT_MS 10U
 #define JUDGE_FRAME_TIMEOUT_MS 50U
 #define JUDGE_TX_INTERVAL_MS ((1000U + JUDGE_TX_MAX_HZ - 1U) / JUDGE_TX_MAX_HZ)  /* 按 0x0301 发送频率上限向上取整的最小帧间隔，单位 ms。 */
+#define JUDGE_TX_RETRY_MAX 2U  /* 同一帧启动失败、TX DMA 错误或发送卡死中止后的最大补发次数；不含首次发送。 */
 
 static uint8_t dma_buffer[JUDGE_DMA_BUFFER_SIZE];
 static uint8_t received_data[JUDGE_DMA_BUFFER_SIZE];
@@ -85,25 +86,66 @@ void Judge_Task(void *argument)
 static void process_transmit(uint32_t now_tick)
 {
     static uint8_t frame[JUDGE_FRAME_MAX_SIZE];
+    static uint16_t frame_length;
     static uint32_t start_tick;
+    static uint8_t retry_count;
+    static bool in_flight;
 
     if (huart6.gState != HAL_UART_STATE_READY)
     {
-        /* 发送完成中断丢失或 DMA 卡住时中止本帧，否则后续帧永远无法启动。 */
+        /* 发送完成中断丢失或 DMA 卡住时中止本帧；中止后同一帧按有界次数补发。 */
         if (now_tick - start_tick >= JUDGE_TX_TIMEOUT_MS)
         {
             (void)HAL_UART_AbortTransmit(&huart6);
+            in_flight = false;
+            if (frame_length != 0U && ++retry_count > JUDGE_TX_RETRY_MAX)
+            {
+                frame_length = 0U;
+            }
         }
         return;
     }
+
+    if (in_flight)
+    {
+        in_flight = false;
+        if (huart6.hdmatx->ErrorCode != HAL_DMA_ERROR_NONE)
+        {
+            /* TX DMA 错误：保留同一帧快照，按有界次数补发；重复帧语义由具体 0x0301 子内容保证。 */
+            if (++retry_count > JUDGE_TX_RETRY_MAX)
+            {
+                frame_length = 0U;
+            }
+        }
+        else
+        {
+            frame_length = 0U;
+            retry_count = 0U;
+        }
+    }
+
     if (now_tick - start_tick < JUDGE_TX_INTERVAL_MS)
     {
         return;
     }
 
-    const uint16_t length = judge_pack_tx(frame, now_tick);
-    if (length > 0U && HAL_UART_Transmit_DMA(&huart6, frame, length) == HAL_OK)
+    if (frame_length == 0U)
+    {
+        frame_length = judge_pack_tx(frame, now_tick);
+        retry_count = 0U;
+        if (frame_length == 0U)
+        {
+            return;
+        }
+    }
+
+    if (HAL_UART_Transmit_DMA(&huart6, frame, frame_length) == HAL_OK)
     {
         start_tick = now_tick;
+        in_flight = true;
+    }
+    else if (++retry_count > JUDGE_TX_RETRY_MAX)
+    {
+        frame_length = 0U;
     }
 }

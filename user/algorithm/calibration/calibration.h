@@ -7,16 +7,14 @@
 #define CAL_AXES 3U
 
 /* BMI088 传感器坐标系下测得的静止陀螺仪零偏。 */
-typedef struct
-{
+typedef struct {
     float bias[CAL_AXES];
     float sigma;
     float ref_temp_c;
 } gyro_bias_t;
 
 /* 单次静止校准窗口的质量限制。 */
-typedef struct
-{
+typedef struct {
     uint32_t samples;
     float duration_s;
     float max_gap_s;
@@ -30,8 +28,7 @@ typedef struct
 /* config 为调用方持有的输出对象，仅在调用期间写入且不保存指针。 */
 void gyro_cal_default(gyro_cal_cfg_t *config);
 
-typedef enum
-{
+typedef enum {
     CAL_OK = 0,
     CAL_BUSY,
     CAL_GYR_MOTION,
@@ -43,8 +40,7 @@ typedef enum
 } cal_status_t;
 
 /* 在线 Welford 统计计算使用的累加状态。 */
-typedef struct
-{
+typedef struct {
     gyro_cal_cfg_t config;
 
     uint32_t gyr_n;

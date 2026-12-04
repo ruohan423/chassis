@@ -9,8 +9,9 @@
 //
 #include "ins_task.h"
 #include "can_commun.h"
-#include "usb_commun.h"
+#include "chassis_port.h"
 #include "uart_commun.h"
+#include "world_heading.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -27,7 +28,6 @@
 static float imu_gyro[3];
 static float imu_accel[3];
 static float attitude_quaternion[4];
-volatile ins_output_t ins_output;
 
 static vqf_real_t gyro_bias[CAL_AXES];
 static vqf_real_t gyro_bias_sigma;
@@ -80,30 +80,36 @@ void INS_Task(void *argument)
 
         static float euler_degrees[3];
         static float current_gyro_bias[CAL_AXES];
+        static world_heading_snapshot_t heading_snapshot;
 
         /* IMU 坐标系即机体坐标系：角速度扣除 VQF 当前零偏估计，加速度为机体系比力（含重力）。 */
         quat_to_euler_deg(attitude_quaternion, euler_degrees);
         (void)getBiasEstimate(current_gyro_bias);
         const float gyro_z = imu_gyro[2] - current_gyro_bias[2];
         const float yaw_rad = euler_degrees[2] * 0.01745329252f;
+        const float quat_norm_sq = attitude_quaternion[0] * attitude_quaternion[0]
+            + attitude_quaternion[1] * attitude_quaternion[1]
+            + attitude_quaternion[2] * attitude_quaternion[2]
+            + attitude_quaternion[3] * attitude_quaternion[3];
+        const bool raw_imu_valid = isfinite(yaw_rad) && isfinite(gyro_z) && quat_norm_sq > 0.25f;
 
-        const int32_t previous_lock = osKernelLock();
-        ins_output.roll_deg = euler_degrees[0];
-        ins_output.pitch_deg = euler_degrees[1];
-        ins_output.yaw_deg = euler_degrees[2];
-        ins_output.gyro_x = imu_gyro[0] - current_gyro_bias[0];
-        ins_output.gyro_y = imu_gyro[1] - current_gyro_bias[1];
-        ins_output.gyro_z = gyro_z;
-        ins_output.accel_x = imu_accel[0];
-        ins_output.accel_y = imu_accel[1];
-        ins_output.accel_z = imu_accel[2];
-        if (previous_lock == 0)
+        world_heading_update(now_tick, yaw_rad, gyro_z, raw_imu_valid, &heading_snapshot);
+
+        uint8_t heading_state = UART_HEADING_STATE_INVALID;
+        if (heading_snapshot.imu_valid)
         {
-            (void)osKernelRestoreLock(previous_lock);
+            heading_state = !heading_snapshot.aligned ? UART_HEADING_STATE_LOCAL_IMU
+                : heading_snapshot.radar_active ? UART_HEADING_STATE_W_RADAR : UART_HEADING_STATE_W_IMU;
         }
-        usb_commun_update_imu(yaw_rad, gyro_z);
-        uart_commun_update_imu(yaw_rad, gyro_z);
-        can_commun_update_imu(yaw_rad);
+        const float published_yaw = heading_snapshot.aligned
+            ? heading_snapshot.world_yaw_rad : heading_snapshot.imu_yaw_rad;
+
+        chassis_port_update_imu(heading_snapshot.imu_yaw_rad, heading_snapshot.world_yaw_rad,
+                                heading_snapshot.yaw_rate_rad_s, heading_snapshot.imu_valid,
+                                heading_snapshot.aligned);
+        uart_commun_update_imu(published_yaw, heading_snapshot.yaw_rate_rad_s, heading_state);
+        /* 0x312 恒为底盘本地 IMU 航向语义，不承载 W 系航向。 */
+        can_commun_update_imu(heading_snapshot.imu_yaw_rad);
 
         next_tick += 1U;
         osDelayUntil(next_tick);

@@ -4,6 +4,7 @@ static uint32_t dma_write_count(const uart_rx_t *rx);
 
 bool uart_rx_start(uart_rx_t *rx)
 {
+    /* Abort 是清理上次接收的尽力操作；是否成功启动由下面的 ReceiveToIdle 返回值决定，调用任务据此重试。 */
     (void)HAL_UART_AbortReceive(rx->handle);
     rx->read_count = 0U;
     rx->wrap_count = 0U;
@@ -75,6 +76,7 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t size)
 {
     (void)size;
 
+    /* 二值信号量只负责唤醒，满时表示已有唤醒待处理，事件合并是预期行为。 */
     if (huart == remote_uart_rx.handle)
     {
         if (HAL_UARTEx_GetRxEventType(huart) == HAL_UART_RXEVENT_TC)
@@ -103,6 +105,13 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t size)
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
+    /* 仅 TX DMA 错误：RX 仍在接收且无线路错误；TX 侧由各自发送状态机恢复，不重启 RX。 */
+    const uint32_t rx_line_errors = HAL_UART_ERROR_PE | HAL_UART_ERROR_NE | HAL_UART_ERROR_FE | HAL_UART_ERROR_ORE;
+    if (huart->RxState == HAL_UART_STATE_BUSY_RX && (huart->ErrorCode & rx_line_errors) == 0U)
+    {
+        return;
+    }
+
     if (huart == remote_uart_rx.handle)
     {
         remote_uart_rx.error_pending = true;
