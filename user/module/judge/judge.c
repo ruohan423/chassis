@@ -121,8 +121,6 @@ static uint16_t received_length;
 static judge_tx_request_t tx_request;
 static bool tx_pending;
 
-
-
 static uint8_t crc8(const uint8_t *data, uint16_t length)
 {
     uint8_t crc = 0xFFU;
@@ -142,7 +140,6 @@ static uint16_t crc16(const uint8_t *data, uint16_t length)
     }
     return crc;
 }
-
 
 static bool dispatch_command(uint16_t cmd_id, const uint8_t *data, uint16_t length, uint32_t now_tick)
 {
@@ -243,7 +240,7 @@ void judge_clear(void)
     }
 }
 
-bool judge_data_is_fresh(const judge_data_package_t *data, judge_data_id_t id, uint32_t now_tick)
+bool judge_is_fresh(const judge_data_package_t *data, judge_data_id_t id, uint32_t now_tick)
 {
     /* 单项新鲜度窗口短于链路超时：单项过期只停止使用该项，链路超时才清空整包。 */
     const uint32_t timeout_ticks = (osKernelGetTickFreq() * JUDGE_DATA_FRESH_TIMEOUT_MS + 999U) / 1000U;
@@ -281,7 +278,7 @@ uint16_t judge_pack_tx(uint8_t *buffer, uint32_t now_tick)
 
     const int32_t previous_lock = osKernelLock();
     /* 发送者 ID 只能取自裁判下发的机器人状态；离线时丢弃请求，不发送错误 ID。 */
-    const bool ready = tx_pending && judge_data_is_fresh(&judge_data, JUDGE_DATA_ROBOT_STATUS, now_tick);
+    const bool ready = tx_pending && judge_is_fresh(&judge_data, JUDGE_DATA_ROBOT_STATUS, now_tick);
     const uint16_t data_length = tx_request.data_length + 6U;
     tx_pending = false;
     if (ready)

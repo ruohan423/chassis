@@ -313,23 +313,14 @@ typedef struct
     uint8_t data[JUDGE_INTERACTION_DATA_SIZE];
 } judge_tx_request_t;
 
-/* 以下接口均要求内核已启动后的任务上下文；实现依赖该前置条件，不处理 osKernelLock 的负返回值。
- * 接收、清空、拼帧复位仅由 Judge_Task 调用；时间单位为 CMSIS-OS2 tick。
- * data 为调用方持有的只读字节流，仅在调用期间借用；接收返回是否识别到支持的有效命令。 */
+/* 任务上下文接口，协议与时序说明见 JUDGE_USAGE.md。 */
 bool judge_receive(const uint8_t *data, uint16_t length, uint32_t now_tick);
 void judge_clear(void);
 void judge_reset_parser(void);
-
-/* data 仅在调用期间只读借用；函数不会保存指针。单项新鲜度窗口短于链路超时：单项过期只停止使用该项，链路超时才清空整包。 */
-bool judge_data_is_fresh(const judge_data_package_t *data, judge_data_id_t id, uint32_t now_tick);
-
-/* 任务中调用，登记一条待发的 0x0301 交互请求，由 Judge_Task 在串口空闲时发出，不代表服务器已执行。
- * data 仅在调用期间只读借用并复制；只保留最新一条，上一条尚未发出时被覆盖；超长请求被丢弃。
- * 启动失败、TX DMA 错误或卡死中止时，Judge_Task 对同一帧做有界补发，子内容需可重复接收。 */
+bool judge_is_fresh(const judge_data_package_t *data, judge_data_id_t id, uint32_t now_tick);
 void judge_send_interaction(uint16_t data_cmd_id, uint16_t receiver_id, const uint8_t *data, uint16_t length);
 void judge_send_sentry(const sentry_cmd_t *command);
-/* 仅 Judge_Task 调用：取走待发请求并组帧到 buffer（至少 JUDGE_FRAME_MAX_SIZE 字节），返回整帧长度；
- * 无请求或机器人状态离线时返回 0。上一帧 DMA 结束前不得调用，以免改写发送中的 buffer。 */
+/* 仅 Judge_Task 调用：组帧到 buffer（>= JUDGE_FRAME_MAX_SIZE），无待发或离线返回 0。 */
 uint16_t judge_pack_tx(uint8_t *buffer, uint32_t now_tick);
 
 #endif

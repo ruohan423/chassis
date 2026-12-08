@@ -52,8 +52,8 @@ void CanCom_Task(void *argument)
 
         if ((int32_t)(now_tick - next_send_tick) >= 0)
         {
-            can_commun_send_imu();
-            can_commun_send_gimbal_active();
+            can_send_imu();
+            can_send_gimbal();
             do
             {
                 next_send_tick += CANCOM_SEND_PERIOD_MS;
@@ -61,21 +61,21 @@ void CanCom_Task(void *argument)
         }
         if ((valid_flags & CANCOM_TASK_REMOTE_FRAME_FLAG) != 0U)
         {
-            can_commun_send_remote();
+            can_send_remote();
         }
         if ((valid_flags & CANCOM_TASK_RADAR_FRAME_FLAG) != 0U)
         {
             uart_radar_obs_t radar_obs;
-            if (uart_read_radar_obs(&radar_obs) && radar_obs.seq != last_radar_seq)
+            if (uart_read_radar(&radar_obs) && radar_obs.seq != last_radar_seq)
             {
                 last_radar_seq = radar_obs.seq;
-                can_commun_send_radar(radar_obs.timestamp, radar_obs.yaw_rad, radar_obs.valid);
+                can_send_radar(radar_obs.timestamp, radar_obs.yaw_rad, radar_obs.valid);
             }
         }
     }
 }
 
-void CanCom_TaskNotifyRemoteFrame(void)
+void CanCom_NotifyRemote(void)
 {
     if (cancom_task_id != NULL)
     {
@@ -83,7 +83,7 @@ void CanCom_TaskNotifyRemoteFrame(void)
     }
 }
 
-void CanCom_TaskNotifyRadarFrame(void)
+void CanCom_NotifyRadar(void)
 {
     if (cancom_task_id != NULL)
     {

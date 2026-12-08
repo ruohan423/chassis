@@ -16,12 +16,12 @@ uint32_t dwt_get_cycles(void)
     return DWT->CYCCNT;
 }
 
-uint32_t dwt_get_elapsed_cycles(uint32_t start_cycles)
+uint32_t dwt_elapsed_cycles(uint32_t start_cycles)
 {
     return dwt_get_cycles() - start_cycles;
 }
 
-uint32_t dwt_cycles_to_us(uint32_t cycles)
+uint32_t dwt_to_us(uint32_t cycles)
 {
     return (uint32_t)(((uint64_t)cycles * 1000000ULL) / SystemCoreClock);
 }
@@ -33,7 +33,7 @@ bool dwt_delay_us(uint32_t delay_us)
 
     if (delay_cycles > UINT32_MAX){return false;}
 
-    while (dwt_get_elapsed_cycles(start_cycles) < (uint32_t)delay_cycles) {
+    while (dwt_elapsed_cycles(start_cycles) < (uint32_t)delay_cycles) {
 
     }
 

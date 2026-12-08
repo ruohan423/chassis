@@ -1,8 +1,7 @@
 #ifndef SENTRY_CHASSIS_CHASSIS_POWER_CONFIG_H
 #define SENTRY_CHASSIS_CHASSIS_POWER_CONFIG_H
 
-/* 底盘功率模型、虚拟缓冲预算、超级电容放电与不限功率硬件保护配置。
- * 功率模型辨识、超电联调或赛规上限调整时仅需修改本文件。 */
+/* 底盘功率模型、虚拟缓冲预算、超级电容放电与不限功率硬件保护配置 */
 
 /* 功率模型 P = k1·Στ² + Σ(τ·ω) + k2·Σω² + 空载功率，τ 为轮侧力矩 Nm，ω 为轮侧角速度 rad/s。
  * k1、k2 为 RMCS 辨识值，对应其电机与减速比；更换电机或减速比后必须重新辨识。 */

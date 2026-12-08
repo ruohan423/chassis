@@ -34,7 +34,7 @@ static vqf_real_t gyro_bias_sigma;
 static float imu_temperature_c;
 
 
-static void quat_to_euler_deg(const float *q, float *euler);
+static void quat_to_euler(const float *q, float *euler);
 static bool startup_ready(void);
 
 
@@ -71,7 +71,7 @@ void INS_Task(void *argument)
 
         updateGyr(imu_gyro);
 
-        if (Calib_IsAccelReady())
+        if (Calib_AccelReady())
         {
             updateAcc(imu_accel);
         }
@@ -82,8 +82,7 @@ void INS_Task(void *argument)
         static float current_gyro_bias[CAL_AXES];
         static world_heading_snapshot_t heading_snapshot;
 
-        /* IMU 坐标系即机体坐标系：角速度扣除 VQF 当前零偏估计，加速度为机体系比力（含重力）。 */
-        quat_to_euler_deg(attitude_quaternion, euler_degrees);
+        quat_to_euler(attitude_quaternion, euler_degrees);
         (void)getBiasEstimate(current_gyro_bias);
         const float gyro_z = imu_gyro[2] - current_gyro_bias[2];
         const float yaw_rad = euler_degrees[2] * 0.01745329252f;
@@ -95,21 +94,12 @@ void INS_Task(void *argument)
 
         world_heading_update(now_tick, yaw_rad, gyro_z, raw_imu_valid, &heading_snapshot);
 
-        uint8_t heading_state = UART_HEADING_STATE_INVALID;
-        if (heading_snapshot.imu_valid)
-        {
-            heading_state = !heading_snapshot.aligned ? UART_HEADING_STATE_LOCAL_IMU
-                : heading_snapshot.radar_active ? UART_HEADING_STATE_W_RADAR : UART_HEADING_STATE_W_IMU;
-        }
-        const float published_yaw = heading_snapshot.aligned
-            ? heading_snapshot.world_yaw_rad : heading_snapshot.imu_yaw_rad;
-
-        chassis_port_update_imu(heading_snapshot.imu_yaw_rad, heading_snapshot.world_yaw_rad,
-                                heading_snapshot.yaw_rate_rad_s, heading_snapshot.imu_valid,
-                                heading_snapshot.aligned);
-        uart_commun_update_imu(published_yaw, heading_snapshot.yaw_rate_rad_s, heading_state);
-        /* 0x312 恒为底盘本地 IMU 航向语义，不承载 W 系航向。 */
-        can_commun_update_imu(heading_snapshot.imu_yaw_rad);
+        chassis_port_imu(heading_snapshot.imu_yaw_rad, heading_snapshot.world_yaw_rad,
+                         heading_snapshot.yaw_rate, heading_snapshot.imu_valid,
+                         heading_snapshot.aligned);
+        uart_update_imu(heading_snapshot.world_yaw_rad, heading_snapshot.yaw_rate);
+        /* 0x312 恒为底盘本地 IMU 航向。 */
+        can_update_imu(heading_snapshot.imu_yaw_rad);
 
         next_tick += 1U;
         osDelayUntil(next_tick);
@@ -143,7 +133,7 @@ static bool startup_ready(void)
 #endif
 }
 
-static void quat_to_euler_deg(const float *q, float *euler)
+static void quat_to_euler(const float *q, float *euler)
 {
     float sin_pitch;
 

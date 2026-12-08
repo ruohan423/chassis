@@ -40,16 +40,16 @@ static bool has_valid_frame;
 static bool stop_latched;  /* 仅 s2=2 急停置位；链路超时进入的停止态不锁存，恢复后按拨杆直接回到对应模式。 */
 
 static bool process_received_data(const uint8_t *data, uint16_t data_length);
-static void RemoteCallback(const Remote *rc);
-static void MouseKeyCallback(const Mouse *mouse, Key_t key, Key_t lastkey);
-static void StopCallback(void);
+static void on_remote(const Remote *rc);
+static void on_mouse_key(const Mouse *mouse, Key_t key, Key_t lastkey);
+static void on_stop(void);
 
 void Remote_Task(void *argument)
 {
     (void)argument;
 
     remote_clear();
-    Remote_RegisterCallbacks(RemoteCallback, MouseKeyCallback, StopCallback);
+    Remote_RegisterCallbacks(on_remote, on_mouse_key, on_stop);
     bool uart_started = uart_rx_start(&remote_uart_rx);
     frame_length = 0U;
     has_valid_frame = false;
@@ -84,8 +84,7 @@ void Remote_Task(void *argument)
             }
         }
 
-        /* 遥控器关机、断线或持续线路错误：回到零输出停止态但不锁存，收到有效帧后按拨杆恢复，不复位系统。 */
-        if (has_valid_frame && watchdog_control_is_expired(WATCH_REMOTE))
+        if (has_valid_frame && watchdog_is_expired(WATCH_REMOTE))
         {
             remote_clear();
             actChassis = CHASSIS_STOP;
@@ -104,12 +103,12 @@ static bool process_received_data(const uint8_t *data, uint16_t data_length)
 
         if (frame_length < RC_FRAME_LENGTH){continue;}
 
-        if (remote_frame_is_valid(frame))
+        if (remote_frame_valid(frame))
         {
             has_valid_frame = true;
             valid_frame_received = true;
             remote_rx(frame);
-            CanCom_TaskNotifyRemoteFrame();
+            CanCom_NotifyRemote();
             frame_length = 0U;
         }
         else
@@ -122,7 +121,7 @@ static bool process_received_data(const uint8_t *data, uint16_t data_length)
 }
 
 
-static void RemoteCallback(const Remote *rc)
+static void on_remote(const Remote *rc)
 {
     /* 只有 s2=2 急停锁存后拨回遥控输入才复位；链路超时后的重连不走复位流程。 */
     if (stop_latched){
@@ -151,7 +150,7 @@ static void RemoteCallback(const Remote *rc)
 }
 
 
-static void MouseKeyCallback(const Mouse *mouse, Key_t key, Key_t lastkey)
+static void on_mouse_key(const Mouse *mouse, Key_t key, Key_t lastkey)
 {
     (void)mouse;
     (void)key;
@@ -178,7 +177,7 @@ static void MouseKeyCallback(const Mouse *mouse, Key_t key, Key_t lastkey)
 }
 
 
-static void StopCallback(void)
+static void on_stop(void)
 {
     stop_latched = true;
     actChassis = CHASSIS_STOP;

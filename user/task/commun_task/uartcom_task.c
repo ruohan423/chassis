@@ -49,12 +49,12 @@ void UartCom_Task(void *argument)
             }
             if (radar_received)
             {
-                CanCom_TaskNotifyRadarFrame();
+                CanCom_NotifyRadar();
             }
         }
 
 #if UART_SEND_TEST
-        uart_test_send_update(now_tick);
+        uart_test_send(now_tick);
 #else
         uart_send_update(now_tick);
 #endif

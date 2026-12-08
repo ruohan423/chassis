@@ -7,12 +7,11 @@ RC_Ctl_t rc_data = {.rc = {1024, 1024, 1024, 1024, 1, 1}};
 #define REMOTE_CHANNEL_MIN 364U
 #define REMOTE_CHANNEL_MAX 1684U
 
-/* 默认空实现 */
 static void remote_control_default(const Remote *rc) {
     (void)rc;
 }
 
-static void mouse_key_control_default(const Mouse *mouse, Key_t key, Key_t lastkey) {
+static void mouse_key_default(const Mouse *mouse, Key_t key, Key_t lastkey) {
     (void)mouse;
     (void)key;
     (void)lastkey;
@@ -21,15 +20,14 @@ static void mouse_key_control_default(const Mouse *mouse, Key_t key, Key_t lastk
 static void stop_control_default(void) {
 }
 
-/* 回调指针 */
-static RemoteControlCallback   remote_control_callback   = remote_control_default;
-static MouseKeyControlCallback mouse_key_callback = mouse_key_control_default;
-static StopControlCallback     stop_callback     = stop_control_default;
+static RemoteControlCallback remote_control_callback = remote_control_default;
+static MouseKeyCallback      mouse_key_callback      = mouse_key_default;
+static StopControlCallback   stop_callback           = stop_control_default;
 
-void Remote_RegisterCallbacks(RemoteControlCallback remoteCb,MouseKeyControlCallback mouseKeyCb,StopControlCallback stopCb) {
-    remote_control_callback   = remoteCb   ? remoteCb   : remote_control_default;
-    mouse_key_callback = mouseKeyCb ? mouseKeyCb : mouse_key_control_default;
-    stop_callback     = stopCb     ? stopCb     : stop_control_default;
+void Remote_RegisterCallbacks(RemoteControlCallback remoteCb, MouseKeyCallback mouseKeyCb, StopControlCallback stopCb) {
+    remote_control_callback = remoteCb   ? remoteCb   : remote_control_default;
+    mouse_key_callback      = mouseKeyCb ? mouseKeyCb : mouse_key_default;
+    stop_callback           = stopCb     ? stopCb     : stop_control_default;
 }
 
 void remote_clear(void)
@@ -59,7 +57,7 @@ void remote_clear(void)
     }
 }
 
-bool remote_frame_is_valid(const uint8_t *RxMsg)
+bool remote_frame_valid(const uint8_t *RxMsg)
 {
     uint16_t ch0 = (uint16_t)((RxMsg[0] | (RxMsg[1] << 8)) & 0x07FFU);
     uint16_t ch1 = (uint16_t)(((RxMsg[1] >> 3) | (RxMsg[2] << 5)) & 0x07FFU);

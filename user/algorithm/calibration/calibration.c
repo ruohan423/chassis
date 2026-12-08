@@ -12,8 +12,8 @@ void gyro_cal_default(gyro_cal_cfg_t *config)
         .max_gap_s = CAL_GAP_S,
         .max_gyr_norm = CAL_GYR_MAX_RS,
         .max_gyr_sigma = GYR_BIAS_SIGMA,
-        .acc_norm_tol_ms2 = CAL_ACC_TOL_MS2,
-        .max_acc_sigma_ms2 = CAL_ACC_SIGMA_MS2,
+        .acc_norm_tol = CAL_ACC_TOL_MS2,
+        .acc_sigma_max = CAL_ACC_SIGMA_MS2,
         .max_temp_drift = CAL_TEMP_DRIFT_C,
     };
 }
@@ -71,7 +71,7 @@ cal_status_t gyro_cal_push(gyro_cal_t *gyro_cal, uint32_t time_ms, const float *
     if (acc_ready) {
         const float accel_norm = sqrtf(accel_ms2[0] * accel_ms2[0]
             + accel_ms2[1] * accel_ms2[1] + accel_ms2[2] * accel_ms2[2]);
-        if (fabsf(accel_norm - GRAVITY_MS2) > gyro_cal->config.acc_norm_tol_ms2) {
+        if (fabsf(accel_norm - GRAVITY_MS2) > gyro_cal->config.acc_norm_tol) {
             return CAL_ACC_MOTION;
         }
     }
@@ -117,7 +117,7 @@ cal_status_t gyro_cal_finish(const gyro_cal_t *gyro_cal, gyro_bias_t *result)
     }
 
     const float accel_sigma = max_sigma(gyro_cal->acc_n, gyro_cal->acc_m2);
-    if (accel_sigma > gyro_cal->config.max_acc_sigma_ms2) {
+    if (accel_sigma > gyro_cal->config.acc_sigma_max) {
         return CAL_ACC_MOTION;
     }
 

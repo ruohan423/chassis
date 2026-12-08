@@ -11,7 +11,7 @@
 3. 只在 VQF 初始化后调用一次 `setBiasEstimate()`，写入校准得到的陀螺仪零偏和不确定度；
    后续不重复调用，避免重置 VQF 的在线零偏估计协方差。
 4. 任务每 1 ms 读取一次 BMI088，并调用 `updateGyr(gyro)`。
-5. 只有 `Calib_IsAccelReady()` 返回真时才调用 `updateAcc(accel)`；加速度计实际配置为 400 Hz。
+5. 只有 `Calib_AccelReady()` 返回真时才调用 `updateAcc(accel)`；加速度计实际配置为 400 Hz。
 6. 每个周期调用 `getQuat6D(quat6d)` 获取六轴姿态。
 7. 温度加热由公共 PWM 模块继续控制，不属于 VQF 的输入更新接口。
 

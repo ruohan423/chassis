@@ -25,9 +25,9 @@ void chassis_power_reset(void)
     expected_power_w = 0.0f;
 }
 
-float chassis_power_update_limit(bool power_unlimited, bool boost, const chassis_feedback_t *feedback,
-                                 const float wheel_speed[CHASSIS_MOTOR_COUNT],
-                                 const int16_t torque_current[CHASSIS_MOTOR_COUNT])
+float chassis_power_limit(bool power_unlimited, bool boost, const chassis_feedback_t *feedback,
+                          const float wheel_speed[CHASSIS_MOTOR_COUNT],
+                          const int16_t torque_current[CHASSIS_MOTOR_COUNT])
 {
     float power_limit_w = feedback->referee_online ? feedback->power_limit_w : CHASSIS_POWER_OFFLINE_LIMIT_W;
 
@@ -71,8 +71,8 @@ float chassis_power_update_limit(bool power_unlimited, bool boost, const chassis
         : (power_limit_w + CHASSIS_POWER_EXCESS_W) * virtual_buffer_j / CHASSIS_POWER_BUFFER_LIMIT_J;
 }
 
-void chassis_power_apply_protection(float wheel_output[CHASSIS_MOTOR_COUNT],
-                                    const uint8_t temperature_c[CHASSIS_MOTOR_COUNT])
+void chassis_power_protect(float wheel_output[CHASSIS_MOTOR_COUNT],
+                           const uint8_t temperature_c[CHASSIS_MOTOR_COUNT])
 {
     float peak_output = 0.0f;
     uint8_t peak_temperature_c = 0U;

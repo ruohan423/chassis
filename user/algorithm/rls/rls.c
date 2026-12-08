@@ -33,7 +33,7 @@ void RLS_construct(RLS *r, float delta_, float lambda_)
     RLS_validate(r);
 }
 
-void RLS_constructWithParam(RLS *r, float delta_, float lambda_, const float *initParam)
+void RLS_init_param(RLS *r, float delta_, float lambda_, const float *initParam)
 {
     int i;
     RLS_construct(r, delta_, lambda_);
@@ -76,7 +76,7 @@ const float *RLS_update(RLS *r, const float *sampleVector, float actualOutput, u
     return r->paramsVector;
 }
 
-void RLS_setParamVector(RLS *r, const float *updatedParams)
+void RLS_set_params(RLS *r, const float *updatedParams)
 {
     int i;
     for (i = 0; i < RLS_DIM; i++) {
@@ -85,5 +85,5 @@ void RLS_setParamVector(RLS *r, const float *updatedParams)
     }
 }
 
-const float *RLS_getParamsVector(const RLS *r) { return r->paramsVector; }
+const float *RLS_get_params(const RLS *r) { return r->paramsVector; }
 float RLS_getOutput(const RLS *r) { return r->output; }

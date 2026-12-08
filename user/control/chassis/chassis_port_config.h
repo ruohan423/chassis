@@ -1,8 +1,7 @@
 #ifndef SENTRY_CHASSIS_CHASSIS_PORT_CONFIG_H
 #define SENTRY_CHASSIS_CHASSIS_PORT_CONFIG_H
 
-/* 底盘硬件适配（chassis_port）配置：换车、改接线、换电机或减速比时核对本文件。
- * 逻辑轮序与 RMCS 一致，固定为左前、左后、右后、右前；四个 ID 须属于同一四电机控制组。 */
+/* 底盘硬件适配配置，固定为左前、左后、右后、右前；四个 ID 须属于同一四电机控制组。 */
 
 /* 轮电机总线与接线。 */
 #define CHASSIS_CAN_BUS                   2U      /* 电机总线，1 为 CAN1、2 为 CAN2 */

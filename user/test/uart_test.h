@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-/* 仅由 UartCom_Task 调用，代替 uart_send_update()；每次调用最多起发一帧模拟数据包。 */
-void uart_test_send_update(uint32_t now_tick);
+/* 仅由 UartCom_Task 调用，代替 uart_send_update() 发送模拟包。 */
+void uart_test_send(uint32_t now_tick);
 
 #endif

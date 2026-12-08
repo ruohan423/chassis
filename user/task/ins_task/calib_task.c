@@ -84,7 +84,7 @@ void Calib_ReadImu(float *gyro, float *accel, float *temperature_c)
     BMI088_read(gyro, accel, temperature_c);
 }
 
-bool Calib_IsAccelReady(void)
+bool Calib_AccelReady(void)
 {
     return BMI088_accel_data_ready() != 0U;
 }
@@ -126,7 +126,7 @@ static bool run_gyro_cal(void)
         }
 
         status = cal_session_push(&calibration_session, now_tick, gyro_sample, accel_sample,
-                                  Calib_IsAccelReady(), sensor_temp_c);
+                                  Calib_AccelReady(), sensor_temp_c);
         if (previous_state == CAL_SESSION_WARMUP && cal_session_state(&calibration_session) == CAL_SESSION_SAMPLE)
         {
             buzzer_play(BUZZER_TONE_STEP_DONE);

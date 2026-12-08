@@ -1,9 +1,4 @@
-/* 上位机串口协议联调用的模拟发送，不创建线程，不用于常规运行。
- * UartCom_Task 在 UART_SEND_TEST 置 1 时调用 uart_test_send_update() 代替 uart_send_update()，接收处理不变；
- * 两者只调用其一，USART1 TX（Normal DMA）仍只由 UartCom_Task 提交。
- * 帧格式与 uart_commun.c 的发送帧一致，载荷为本文件的固定模拟数据，不读取也不改写 judge_data、IMU 和云台反馈。
- * 时间比较直接以 tick 计，要求内核时钟为 1000 Hz。
- */
+/* 上位机串口协议联调模拟发送，UART_SEND_TEST=1 时由 UartCom_Task 调用 uart_test_send()。 */
 #include "uart_test.h"
 
 #include <stddef.h>
@@ -15,7 +10,7 @@
 
 #define UART_TEST_TX_TIMEOUT_MS    50U                                          /* 单帧 DMA 发送超时，单位 ms；超时后中止本帧，与 uart_commun.c 一致。 */
 #define UART_TEST_FRAME_COUNT      3U                                           /* 每种数据包循环发送的模拟帧数。 */
-#define UART_TEST_TX_BUFFER_SIZE   (8U + sizeof(ground_robot_position_t) + 1U)  /* 最长帧：4 字节帧头、4 字节时间戳、40 字节载荷和 1 字节帧尾。 */
+#define UART_TEST_TX_BUFFER_SIZE   (8U + sizeof(ground_robot_position_t) + UART_FRAME_CRC_SIZE)  /* 最长帧：4 字节帧头、4 字节时间戳、40 字节载荷和 2 字节 CRC16。 */
 
 typedef struct
 {
@@ -25,13 +20,13 @@ typedef struct
     const uint8_t *frames;      /* UART_TEST_FRAME_COUNT 帧载荷连续存放，每帧 length 字节。 */
 } test_packet_t;
 
-_Static_assert(UART_TEST_TX_BUFFER_SIZE >= sizeof(uart_send_cmd_t), "发送缓冲区必须容纳状态帧");
+_Static_assert(UART_TEST_TX_BUFFER_SIZE >= UART_FRAME_OVERHEAD + UART_STATE_PAYLOAD_SIZE, "发送缓冲区必须容纳状态帧");
 
-/* 0x1001 底盘状态帧；frame_timestamp 在发送时填入当前 tick。 */
-static const uart_send_cmd_t state_frames[UART_TEST_FRAME_COUNT] = {
-    {.frame_header = 0x1001U, .data = {.chassis_yaw = 0.0f, .chassis_wz = 0.0f, .pitch_status = false, .energy_mechanis_done = false}, .eof = 0xA5U},
-    {.frame_header = 0x1001U, .data = {.chassis_yaw = 1.5708f, .chassis_wz = 3.1416f, .pitch_status = true, .energy_mechanis_done = false}, .eof = 0xA5U},
-    {.frame_header = 0x1001U, .data = {.chassis_yaw = -1.5708f, .chassis_wz = -3.1416f, .pitch_status = false, .energy_mechanis_done = true}, .eof = 0xA5U},
+/* 0x1001 底盘状态帧模拟载荷；发送时按统一紧凑 19 字节格式封装。 */
+static const uart_state_data_t state_frames[UART_TEST_FRAME_COUNT] = {
+    {.chassis_yaw = 0.0f, .chassis_wz = 0.0f, .pitch_status = false},
+    {.chassis_yaw = 1.5708f, .chassis_wz = 3.1416f, .pitch_status = true},
+    {.chassis_yaw = -1.5708f, .chassis_wz = -3.1416f, .pitch_status = false},
 };
 
 static const game_status_t game_status_frames[UART_TEST_FRAME_COUNT] = {
@@ -158,15 +153,14 @@ static const test_packet_t test_judge_packets[] = {
 #define UART_TEST_JUDGE_COUNT  (sizeof(test_judge_packets) / sizeof(test_judge_packets[0]))  /* 模拟的裁判数据包种类数，由上表推出，不直接修改。 */
 #define UART_TEST_STATE_INDEX  UART_TEST_JUDGE_COUNT                                         /* 状态帧在发送时刻表和帧序号表中的下标。 */
 
-/* DMA 发送缓冲区：仅在 huart1.gState 回到 READY（上一帧结束或已中止）后改写。 */
 static uint8_t test_tx_buffer[UART_TEST_TX_BUFFER_SIZE];
 static uint32_t test_due_tick[UART_TEST_JUDGE_COUNT + 1U];
 static uint8_t test_frame_index[UART_TEST_JUDGE_COUNT + 1U];
-static uint32_t test_tx_start_tick;
-static uint8_t test_next_judge_packet;
+static uint32_t tx_start_tick;
+static uint8_t next_judge_packet;
 static bool test_started;
 
-void uart_test_send_update(uint32_t now_tick)
+void uart_test_send(uint32_t now_tick)
 {
     if (!test_started)
     {
@@ -176,26 +170,25 @@ void uart_test_send_update(uint32_t now_tick)
         }
         test_started = true;
     }
-    else if (now_tick - test_tx_start_tick < UART_SEND_MIN_INTERVAL_MS)
+    else if (now_tick - tx_start_tick < UART_SEND_MIN_INTERVAL_MS)
     {
         return;
     }
     if (huart1.gState != HAL_UART_STATE_READY)
     {
-        if (now_tick - test_tx_start_tick >= UART_TEST_TX_TIMEOUT_MS)
+        if (now_tick - tx_start_tick >= UART_TEST_TX_TIMEOUT_MS)
         {
             (void)HAL_UART_AbortTransmit(&huart1);
         }
         return;
     }
 
-    /* 每次调用最多起发一帧：状态帧到期优先，其余按轮询顺序取第一个到期的裁判数据包。 */
     uint8_t selected = UART_TEST_STATE_INDEX;
     if ((int32_t)(now_tick - test_due_tick[UART_TEST_STATE_INDEX]) < 0)
     {
         for (uint8_t checked = 0U; checked < UART_TEST_JUDGE_COUNT; checked++)
         {
-            selected = (uint8_t)((test_next_judge_packet + checked) % UART_TEST_JUDGE_COUNT);
+            selected = (uint8_t)((next_judge_packet + checked) % UART_TEST_JUDGE_COUNT);
             if ((int32_t)(now_tick - test_due_tick[selected]) >= 0)
             {
                 break;
@@ -208,16 +201,25 @@ void uart_test_send_update(uint32_t now_tick)
         return;
     }
 
-    uint16_t length = sizeof(uart_send_cmd_t);
+    uint16_t length = UART_FRAME_OVERHEAD + UART_STATE_PAYLOAD_SIZE;
     uint16_t period_ms = UART_STATE_SEND_INTERVAL_MS;
     if (selected == UART_TEST_STATE_INDEX)
     {
-        memcpy(test_tx_buffer, &state_frames[test_frame_index[selected]], sizeof(uart_send_cmd_t));
-        memcpy(&test_tx_buffer[offsetof(uart_send_cmd_t, frame_timestamp)], &now_tick, sizeof(now_tick));
+        const uart_state_data_t *state = &state_frames[test_frame_index[selected]];
+        test_tx_buffer[0] = UART_FRAME_SOF;
+        test_tx_buffer[1] = UART_STATE_PAYLOAD_SIZE;
+        test_tx_buffer[2] = (uint8_t)UART_CMD_ID_STATE;
+        test_tx_buffer[3] = (uint8_t)(UART_CMD_ID_STATE >> 8U);
+        memcpy(&test_tx_buffer[4], &now_tick, sizeof(now_tick));
+        memcpy(&test_tx_buffer[8], &state->chassis_yaw, sizeof(state->chassis_yaw));
+        memcpy(&test_tx_buffer[12], &state->chassis_wz, sizeof(state->chassis_wz));
+        test_tx_buffer[16] = state->pitch_status ? 1U : 0U;
+        const uint16_t frame_crc = uart_crc16(test_tx_buffer, (uint16_t)(length - UART_FRAME_CRC_SIZE));
+        test_tx_buffer[length - 2U] = (uint8_t)frame_crc;
+        test_tx_buffer[length - 1U] = (uint8_t)(frame_crc >> 8U);
     }
     else
     {
-        /* 与 uart_commun.c 的裁判转发帧一致：0x5A、载荷长度、小端命令码、4 字节 tick、载荷、0xA5。 */
         const test_packet_t *packet = &test_judge_packets[selected];
         test_tx_buffer[0] = 0x5AU;
         test_tx_buffer[1] = packet->length;
@@ -225,19 +227,21 @@ void uart_test_send_update(uint32_t now_tick)
         test_tx_buffer[3] = (uint8_t)(packet->command_id >> 8U);
         memcpy(&test_tx_buffer[4], &now_tick, sizeof(now_tick));
         memcpy(&test_tx_buffer[8], &packet->frames[(uint16_t)test_frame_index[selected] * packet->length], packet->length);
-        test_tx_buffer[8U + packet->length] = 0xA5U;
-        length = (uint16_t)(8U + packet->length + 1U);
+        length = (uint16_t)(8U + packet->length + UART_FRAME_CRC_SIZE);
+        const uint16_t frame_crc = uart_crc16(test_tx_buffer, (uint16_t)(length - UART_FRAME_CRC_SIZE));
+        test_tx_buffer[length - 2U] = (uint8_t)frame_crc;
+        test_tx_buffer[length - 1U] = (uint8_t)(frame_crc >> 8U);
         period_ms = packet->period_ms;
     }
 
     if (HAL_UART_Transmit_DMA(&huart1, test_tx_buffer, length) == HAL_OK)
     {
-        test_tx_start_tick = now_tick;
+        tx_start_tick = now_tick;
         test_due_tick[selected] += period_ms;
         test_frame_index[selected] = (uint8_t)((test_frame_index[selected] + 1U) % UART_TEST_FRAME_COUNT);
         if (selected != UART_TEST_STATE_INDEX)
         {
-            test_next_judge_packet = (uint8_t)((selected + 1U) % UART_TEST_JUDGE_COUNT);
+            next_judge_packet = (uint8_t)((selected + 1U) % UART_TEST_JUDGE_COUNT);
         }
     }
 }

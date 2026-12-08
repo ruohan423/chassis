@@ -86,7 +86,7 @@ typedef struct
     uint16_t judge_sent_mask;
     uint8_t next_judge_packet;
     uint32_t last_send_tick;
-    uint32_t last_state_send_tick;
+    uint32_t state_send_tick;
     bool has_sent_packet;
     bool has_sent_state;
 } usb_send_state_t;
@@ -100,11 +100,11 @@ typedef enum
 
 static usb_send_state_t send_state;
 
-volatile float usb_chassis_yaw_rad;
-volatile float usb_chassis_wz_rad_s;
-volatile bool usb_chassis_imu_valid;
+volatile float usb_chassis_yaw;
+volatile float usb_chassis_wz;
+volatile bool usb_imu_valid;
 
-void usb_commun_update_imu(float yaw_rad, float yaw_rate_rad_s)
+void usb_update_imu(float yaw_rad, float yaw_rate)
 {
     const int32_t previous_lock = osKernelLock();
     if (previous_lock < 0)
@@ -112,9 +112,9 @@ void usb_commun_update_imu(float yaw_rad, float yaw_rate_rad_s)
         return;
     }
 
-    usb_chassis_yaw_rad = yaw_rad;
-    usb_chassis_wz_rad_s = yaw_rate_rad_s;
-    usb_chassis_imu_valid = true;
+    usb_chassis_yaw = yaw_rad;
+    usb_chassis_wz = yaw_rate;
+    usb_imu_valid = true;
     if (previous_lock == 0)
     {
         (void)osKernelRestoreLock(previous_lock);
@@ -137,12 +137,11 @@ static uint32_t last_receive_tick;
 static receive_cmd_t received_command;
 static bool command_pending;
 
-/* CDC 异步发送会持有 buffer；仅接收模块静态缓冲区，TxState 清零前调用方不得修改或复用。 */
 static bool usb_transmit(uint8_t *buffer, uint16_t length);
 static bool usb_send_chassis(uint32_t now_tick);
-static usb_send_result_t usb_send_judge_data(uint32_t now_tick, uint8_t index);
+static usb_send_result_t usb_send_judge(uint32_t now_tick, uint8_t index);
 static bool usb_is_ready(void);
-static usb_send_result_t usb_send_state_if_due(uint32_t now_tick);
+static usb_send_result_t usb_send_state(uint32_t now_tick);
 
 void usb_send_update(uint32_t now_tick)
 {
@@ -156,16 +155,15 @@ void usb_send_update(uint32_t now_tick)
         return;
     }
 
-    if (usb_send_state_if_due(now_tick) != USB_SEND_NOT_DUE)
+    if (usb_send_state(now_tick) != USB_SEND_NOT_DUE)
     {
         return;
     }
 
-    /* 裁判包不设独立周期：每次至多提交一包，轮询起点后移，避免高频包饿死低频包。 */
     for (uint8_t checked = 0U; checked < USB_JUDGE_PACKET_COUNT; checked++)
     {
         const uint8_t index = (uint8_t)((send_state.next_judge_packet + checked) % USB_JUDGE_PACKET_COUNT);
-        const usb_send_result_t result = usb_send_judge_data(now_tick, index);
+        const usb_send_result_t result = usb_send_judge(now_tick, index);
         if (result == USB_SEND_BLOCKED)
         {
             return;
@@ -191,9 +189,9 @@ static bool usb_is_ready(void)
     return ready;
 }
 
-static usb_send_result_t usb_send_state_if_due(uint32_t now_tick)
+static usb_send_result_t usb_send_state(uint32_t now_tick)
 {
-    if (send_state.has_sent_state && now_tick - send_state.last_state_send_tick < USB_STATE_SEND_INTERVAL_MS)
+    if (send_state.has_sent_state && now_tick - send_state.state_send_tick < USB_STATE_SEND_INTERVAL_MS)
     {
         return USB_SEND_NOT_DUE;
     }
@@ -204,7 +202,7 @@ static usb_send_result_t usb_send_state_if_due(uint32_t now_tick)
     }
 
     send_state.has_sent_state = true;
-    send_state.last_state_send_tick = now_tick;
+    send_state.state_send_tick = now_tick;
     send_state.has_sent_packet = true;
     send_state.last_send_tick = now_tick;
     return USB_SEND_SENT;
@@ -226,8 +224,7 @@ static bool usb_transmit(uint8_t *buffer, uint16_t length)
 static bool usb_send_chassis(uint32_t now_tick)
 {
     static gimbal_data_t gimbal_feedback;
-    /* 云台板反馈超时时两个状态位按 0 上报，不沿用离线前的旧值。 */
-    const bool gimbal_online = can_commun_read_gimbal_data(&gimbal_feedback);
+    const bool gimbal_online = can_read_gimbal(&gimbal_feedback);
 
     memset(&chassis_packet, 0, sizeof(chassis_packet));
     chassis_packet.frame_timestamp = now_tick;
@@ -236,8 +233,8 @@ static bool usb_send_chassis(uint32_t now_tick)
     {
         return false;
     }
-    chassis_packet.data.chassis_yaw = usb_chassis_yaw_rad;
-    chassis_packet.data.chassis_wz = usb_chassis_wz_rad_s;
+    chassis_packet.data.chassis_yaw = usb_chassis_yaw;
+    chassis_packet.data.chassis_wz = usb_chassis_wz;
     if (previous_lock == 0)
     {
         (void)osKernelRestoreLock(previous_lock);
@@ -249,7 +246,7 @@ static bool usb_send_chassis(uint32_t now_tick)
     return usb_transmit((uint8_t *)&chassis_packet, sizeof(chassis_packet));
 }
 
-static usb_send_result_t usb_send_judge_data(uint32_t now_tick, uint8_t index)
+static usb_send_result_t usb_send_judge(uint32_t now_tick, uint8_t index)
 {
     const usb_judge_packet_t *packet = &judge_packets[index];
     const uint16_t sent_bit = (uint16_t)(1U << index);
@@ -301,7 +298,7 @@ void usb_receive_reset(void)
     receive_reset_pending = true;
 }
 
-void usb_receive_from_isr(uint8_t *buffer, uint32_t length)
+void usb_rx_isr(uint8_t *buffer, uint32_t length)
 {
     /* OUT 端点尚未重装，只有一个待处理包；先复制，避免任务依赖驱动缓冲区的内容。 */
     if (length > sizeof(receive_buffer))
@@ -414,10 +411,9 @@ void usb_receive_process(uint32_t now_tick, uint32_t frame_timeout_ticks)
                         };
                         memcpy(&active.gimabal_tar_angle, &receive_frame[offsetof(receive_cmd_t, data.gimabal_tar_angle)], sizeof(active.gimabal_tar_angle));
                         memcpy(&active.gimabal_pat_angle, &receive_frame[offsetof(receive_cmd_t, data.gimabal_pat_angle)], sizeof(active.gimabal_pat_angle));
-                        /* 云台指令交给 CAN 通信模块，由 CanCom_Task 周期发往云台板；角度非有限值的帧不转发，也不刷新云台指令时间。 */
                         if (isfinite(active.gimabal_tar_angle) && isfinite(active.gimabal_pat_angle))
                         {
-                            can_commun_update_gimbal_active(&active);
+                            can_update_gimbal(&active);
                         }
                     }
                     else

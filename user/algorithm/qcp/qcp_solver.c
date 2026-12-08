@@ -8,8 +8,8 @@
 
 static void build_polygon(qcp_workspace_t *workspace, float rhombus_right, float rhombus_top, float x_max, float y_max);
 static bool point_inside_polygon(qcp_point_t p, const qcp_polygon_t *polygon);
-static qcp_point_t best_point_at_intersections(qcp_point_t objective, const qcp_polygon_t *polygon,
-                                               const qcp_quadratic_t *quadratic);
+static qcp_point_t best_intersect_point(qcp_point_t objective, const qcp_polygon_t *polygon,
+                                        const qcp_quadratic_t *quadratic);
 
 qcp_point_t qcp_solve(qcp_point_t objective, float x_max, float y_max, float rhombus_right, float rhombus_top,
                       const float *quadratic, qcp_workspace_t *workspace)
@@ -58,7 +58,7 @@ qcp_point_t qcp_solve(qcp_point_t objective, float x_max, float y_max, float rho
         }
     }
 
-    return best_point_at_intersections(objective, &workspace->polygon, constraint);
+    return best_intersect_point(objective, &workspace->polygon, constraint);
 }
 
 /* 生成逆时针、无重复顶点的线性可行域，要求两个菱形半轴为正。 */
@@ -173,8 +173,8 @@ static bool point_inside_polygon(qcp_point_t p, const qcp_polygon_t *polygon)
 }
 
 /* 最优点不在多边形内时，在满足二次约束的顶点及各边与二次边界的交点中取目标最大者。 */
-static qcp_point_t best_point_at_intersections(qcp_point_t objective, const qcp_polygon_t *polygon,
-                                               const qcp_quadratic_t *quadratic)
+static qcp_point_t best_intersect_point(qcp_point_t objective, const qcp_polygon_t *polygon,
+                                        const qcp_quadratic_t *quadratic)
 {
     float max_value = -INFINITY;
     qcp_point_t best = {0.0f, 0.0f};

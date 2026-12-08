@@ -19,7 +19,7 @@ void watchdog_swdg_feed(watchdog_swdg_t *watchdog)
     watchdog->last_feed_tick = osKernelGetTickCount();
 }
 
-bool watchdog_swdg_is_expired(const watchdog_swdg_t *watchdog)
+bool watchdog_swdg_expired(const watchdog_swdg_t *watchdog)
 {
     return (osKernelGetTickCount() - watchdog->last_feed_tick) >= watchdog->timeout_ms;
 }

@@ -114,7 +114,6 @@ typedef enum
     C620_err_overhot=8,//过温错误
    }C620_err_t;
 
-/* 各接收函数写入 Dst，并只读借用调用期间有效的 8 字节 CAN 载荷；函数不会保存载荷指针。 */
 void RM6623_Receive(RM6623_TypeDef *Dst, const uint8_t *Data);
 void RM3510_Receive(RM3510_TypeDef *Dst, const uint8_t *Data);
 void RM3508_Receive(RM3508_TypeDef *Dst, const uint8_t *Data);

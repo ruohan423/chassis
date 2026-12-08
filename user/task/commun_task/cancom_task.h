@@ -5,7 +5,7 @@
 #define CANCOM_TASK_RADAR_FRAME_FLAG   0x02U
 
 void CanCom_Task(void *argument);
-void CanCom_TaskNotifyRemoteFrame(void);
-void CanCom_TaskNotifyRadarFrame(void);
+void CanCom_NotifyRemote(void);
+void CanCom_NotifyRadar(void);
 
 #endif //SENTRY_CHASSIS_CANCOM_TASK_H

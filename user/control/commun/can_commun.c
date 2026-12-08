@@ -4,6 +4,7 @@
 #include "can.h"
 #include "cmsis_os2.h"
 #include "FreeRTOS.h"
+#include "judge.h"
 #include "remote.h"
 #include "super_capacitor.h"
 #include "task.h"
@@ -17,7 +18,7 @@
 #define CAN_COMMUN_RADAR_AGE_INVALID  0xFFFFU
 
 static gimbal_data_t gimbal_data;
-static can_commun_gimbal_sample_t gimbal_history[CAN_COMMUN_GIMBAL_HISTORY_CAPACITY];
+static gimbal_sample_t gimbal_history[CAN_COMMUN_GIMBAL_HISTORY_CAPACITY];
 static uint8_t gimbal_history_head;
 static uint8_t gimbal_history_count;
 static uint8_t remote_data[CAN_COMMUN_REMOTE_LENGTH];
@@ -28,7 +29,7 @@ static bool imu_pending;
 static gimbal_active_t gimbal_active;
 static uint32_t gimbal_active_tick;
 
-static void can_commun_on_receive(CAN_HandleTypeDef *handle, const user_can_frame_t *frame)
+static void can_on_rx(CAN_HandleTypeDef *handle, const user_can_frame_t *frame)
 {
     (void)handle;
     if (frame->extended)
@@ -36,10 +37,9 @@ static void can_commun_on_receive(CAN_HandleTypeDef *handle, const user_can_fram
         return;
     }
 
-    /* CAN1 板间总线还承载电容板状态帧，按帧标识分发给对应设备模块。 */
     if (frame->id == SUPER_CAPACITOR_RX_ID && frame->length == SUPER_CAPACITOR_STATUS_LENGTH)
     {
-        super_capacitor_update_status(frame->data);
+        supercap_update_status(frame->data);
         return;
     }
 
@@ -50,20 +50,19 @@ static void can_commun_on_receive(CAN_HandleTypeDef *handle, const user_can_fram
 
     int16_t yaw_angle;
     memcpy(&yaw_angle, &frame->data[0], sizeof(yaw_angle));
-    const bool angle_valid = ((frame->data[4] & 0x04U) != 0U)
+    const bool angle_valid = ((frame->data[2] & 0x04U) != 0U)
         && yaw_angle >= -CAN_COMMUN_ANGLE_MAX_LSB && yaw_angle <= CAN_COMMUN_ANGLE_MAX_LSB;
     const float yaw_angle_rad = angle_valid ? ((float)yaw_angle * CAN_COMMUN_ANGLE_LSB_RAD) : 0.0f;
-    /* CAN1_RX0_IRQn 优先级为 5，等于 configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY，ISR 调用合法。 */
+    /* CAN1_RX0_IRQn 优先级为 5，等于 configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY。 */
     const uint32_t tick = osKernelGetTickCount();
     const UBaseType_t saved_mask = taskENTER_CRITICAL_FROM_ISR();
     gimbal_data.yaw_angle_rad = yaw_angle_rad;
-    gimbal_data.pitch_status = (frame->data[4] & 0x01U) != 0U;
-    gimbal_data.energy_mechanis_done = (frame->data[4] & 0x02U) != 0U;
+    gimbal_data.pitch_status = (frame->data[2] & 0x01U) != 0U;
+    gimbal_data.energy_mechanis_done = (frame->data[2] & 0x02U) != 0U;
     gimbal_data.angle_valid = angle_valid;
     gimbal_data.tick = tick;
     gimbal_data.online = true;
 
-    /* 0x301 全模式长期有效，持续写入环形历史，供自动导航切入时立即插值。 */
     gimbal_history[gimbal_history_head].tick = tick;
     gimbal_history[gimbal_history_head].theta_bg_rad = yaw_angle_rad;
     gimbal_history[gimbal_history_head].angle_valid = angle_valid;
@@ -77,13 +76,12 @@ static void can_commun_on_receive(CAN_HandleTypeDef *handle, const user_can_fram
 
 bool can_commun_init(void)
 {
-    user_can_register_rx_callback(&hcan1, can_commun_on_receive);
+    user_can_callback(&hcan1, can_on_rx);
     return user_can_start(&hcan1);
 }
 
-bool can_commun_read_gimbal_data(gimbal_data_t *data)
+bool can_read_gimbal(gimbal_data_t *data)
 {
-    /* 当前时刻与快照在同一临界区内读取，避免接收中断在两者之间刷新时间戳而被误判为超时。 */
     taskENTER_CRITICAL();
     const uint32_t now_tick = osKernelGetTickCount();
     *data = gimbal_data;
@@ -96,9 +94,8 @@ bool can_commun_read_gimbal_data(gimbal_data_t *data)
     return data->online;
 }
 
-uint8_t can_commun_read_gimbal_history(can_commun_gimbal_sample_t *samples, uint8_t capacity, uint32_t *now_tick)
+uint8_t can_read_history(gimbal_sample_t *samples, uint8_t capacity, uint32_t *now_tick)
 {
-    /* 临界区仅完成时间戳读取与环形数组复制，插值和跳变检查全部在临界区外执行。 */
     taskENTER_CRITICAL();
     *now_tick = osKernelGetTickCount();
     const uint8_t count = gimbal_history_count <= capacity ? gimbal_history_count : capacity;
@@ -121,7 +118,7 @@ uint8_t can_commun_read_gimbal_history(can_commun_gimbal_sample_t *samples, uint
     return count;
 }
 
-void can_commun_update_imu(float yaw_rad)
+void can_update_imu(float yaw_rad)
 {
     const int32_t previous_lock = osKernelLock();
     if (previous_lock < 0)
@@ -136,7 +133,7 @@ void can_commun_update_imu(float yaw_rad)
     }
 }
 
-void can_commun_update_gimbal_active(const gimbal_active_t *active)
+void can_update_gimbal(const gimbal_active_t *active)
 {
     const int32_t previous_lock = osKernelLock();
     if (previous_lock < 0)
@@ -152,7 +149,7 @@ void can_commun_update_gimbal_active(const gimbal_active_t *active)
     }
 }
 
-void can_commun_send_remote(void)
+void can_send_remote(void)
 {
     if (!remote_pending)
     {
@@ -190,7 +187,7 @@ void can_commun_send_remote(void)
     }
 }
 
-void can_commun_send_imu(void)
+void can_send_imu(void)
 {
     if (!imu_pending)
     {
@@ -202,14 +199,27 @@ void can_commun_send_imu(void)
         }
 
         const float yaw_rad = imu_yaw_rad;
+        const uint32_t now_tick = osKernelGetTickCount();
+        const bool heat_valid = judge_is_fresh(&judge_data, JUDGE_DATA_ROBOT_STATUS, now_tick)
+            && judge_is_fresh(&judge_data, JUDGE_DATA_POWER_HEAT, now_tick);
+        const uint16_t heat_now = heat_valid ? judge_data.power_heat.shooter_17mm_barrel_heat : 0U;
+        const uint16_t heat_limit = heat_valid ? judge_data.robot_status.shooter_barrel_heat_limit : 0U;
+        /* 0x0207 仅发弹时更新，按 valid_mask 判断有效性。 */
+        const float bullet_mps = ((judge_data.valid_mask & (1UL << JUDGE_DATA_SHOOT)) != 0U)
+            ? judge_data.shoot.initial_speed : 0.0f;
         if (previous_lock == 0)
         {
             (void)osKernelRestoreLock(previous_lock);
         }
 
-        /* yaw 来自欧拉角，本身在 -π～π 内，不会超出 int16 表示范围。 */
         const int16_t yaw = (int16_t)lroundf(yaw_rad / CAN_COMMUN_ANGLE_LSB_RAD);
         memcpy(&imu_data[0], &yaw, sizeof(yaw));
+        memcpy(&imu_data[2], &heat_now, sizeof(heat_now));
+        memcpy(&imu_data[4], &heat_limit, sizeof(heat_limit));
+        const float speed_scaled = bullet_mps / CAN_COMMUN_BULLET_SPEED_LSB_M_S;
+        const int16_t bullet_speed = (speed_scaled > 0.0f)
+            ? (int16_t)((speed_scaled < 32767.0f) ? lroundf(speed_scaled) : 32767L) : 0;
+        memcpy(&imu_data[6], &bullet_speed, sizeof(bullet_speed));
         imu_pending = true;
     }
 
@@ -219,7 +229,7 @@ void can_commun_send_imu(void)
     }
 }
 
-void can_commun_send_gimbal_active(void)
+void can_send_gimbal(void)
 {
     static uint8_t active_frame[CAN_COMMUN_GIMBAL_ACTIVE_LENGTH];
     static gimbal_active_t active_snapshot;
@@ -236,7 +246,6 @@ void can_commun_send_gimbal_active(void)
         (void)osKernelRestoreLock(previous_lock);
     }
 
-    /* 上电未收到指令或上位机指令超时：按全零默认发送，即升起云台、跟随底盘、关闭能量机关。 */
     if (timed_out)
     {
         active_snapshot = (gimbal_active_t){0};
@@ -246,16 +255,14 @@ void can_commun_send_gimbal_active(void)
         / CAN_COMMUN_ANGLE_LSB_RAD);
     const uint16_t patrol_angle = (uint16_t)lroundf(fmaxf(0.0f,
         fminf(active_snapshot.gimabal_pat_angle / CAN_COMMUN_ANGLE_LSB_RAD, 65535.0f)));
-    active_frame[0] = (uint8_t)((active_snapshot.pitch_cmd ? 0x01U : 0U)
-        | (active_snapshot.activate_energy ? 0x02U : 0U)
-        | ((active_snapshot.gimabal_model & 0x03U) << 2U));
-    memcpy(&active_frame[1], &target_angle, sizeof(target_angle));
-    memcpy(&active_frame[3], &patrol_angle, sizeof(patrol_angle));
-    /* 周期状态帧不重试：邮箱忙时丢弃本帧，下个周期发送最新指令。 */
+    active_frame[0] = active_snapshot.pitch_cmd;
+    active_frame[1] = active_snapshot.gimabal_model;
+    memcpy(&active_frame[2], &target_angle, sizeof(target_angle));
+    memcpy(&active_frame[4], &patrol_angle, sizeof(patrol_angle));
     (void)user_can_send(&hcan1, CAN_COMMUN_GIMBAL_ACTIVE_ID, active_frame, CAN_COMMUN_GIMBAL_ACTIVE_LENGTH);
 }
 
-void can_commun_send_radar(uint32_t timestamp, float yaw_rad, bool valid)
+void can_send_radar(uint32_t timestamp, float yaw_rad, bool valid)
 {
     uint8_t radar_frame[CAN_COMMUN_RADAR_LENGTH];
     int16_t yaw_1e4 = 0;

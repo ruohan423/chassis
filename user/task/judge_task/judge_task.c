@@ -73,7 +73,7 @@ void Judge_Task(void *argument)
             }
         }
 
-        if (has_valid_frame && watchdog_control_is_expired(WATCH_JUDGE))
+        if (has_valid_frame && watchdog_is_expired(WATCH_JUDGE))
         {
             judge_clear();
             has_valid_frame = false;

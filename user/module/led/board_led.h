@@ -15,8 +15,8 @@ void board_led_on(board_led_t led);
 void board_led_off(board_led_t led);
 void board_led_set(board_led_t led, bool on);
 void board_led_toggle(board_led_t led);
-bool board_led_is_on(board_led_t led);
-void board_led_all_on(void);
-void board_led_all_off(void);
+bool led_is_on(board_led_t led);
+void led_all_on(void);
+void led_all_off(void);
 
 #endif

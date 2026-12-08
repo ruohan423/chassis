@@ -8,25 +8,15 @@
 #include "judge.h"
 #include "usart.h"
 
-#define UART_RX_BUFFER_SIZE 1024U
-#define UART_STATE_FRAME_HEADER   0x1001U
-#define UART_CONTROL_FRAME_HEADER 0x1002U
-#define UART_SENTRY_FRAME_HEADER  0x1003U
-#define UART_RADAR_FRAME_HEADER   0x1004U
-#define UART_STATE_FRAME_SIZE     24U
-#define UART_CONTROL_FRAME_SIZE   sizeof(uart_receive_cmd_t)
-#define UART_SENTRY_FRAME_SIZE    sizeof(uart_receive_sentry_t)
-#define UART_RADAR_FRAME_SIZE     14U
-#define UART_JUDGE_PACKET_COUNT 16U
+#define UART_RX_BUFFER_SIZE             1024U
+#define UART_STATE_FRAME_SIZE           (UART_FRAME_OVERHEAD + UART_STATE_PAYLOAD_SIZE)
+#define UART_CONTROL_FRAME_SIZE         (UART_FRAME_OVERHEAD + UART_CONTROL_PAYLOAD_SIZE)
+#define UART_SENTRY_FRAME_SIZE          (UART_FRAME_OVERHEAD + UART_SENTRY_PAYLOAD_SIZE)
+#define UART_RADAR_FRAME_SIZE           (UART_FRAME_OVERHEAD + UART_RADAR_PAYLOAD_SIZE)
+#define UART_RX_MAX_FRAME_SIZE          UART_CONTROL_FRAME_SIZE
+#define UART_JUDGE_PACKET_COUNT         16U
 #define UART_JUDGE_PACKET_MAX_DATA_SIZE sizeof(ground_robot_position_t)
-#define UART_TX_BUFFER_SIZE (8U + sizeof(uint32_t) + UART_JUDGE_PACKET_MAX_DATA_SIZE + 1U)
-
-typedef struct __attribute__((packed))
-{
-    uint8_t sof;
-    uint8_t length;
-    uint16_t id;
-} uart_frame_header_t;
+#define UART_TX_BUFFER_SIZE             (UART_FRAME_OVERHEAD + UART_JUDGE_PACKET_MAX_DATA_SIZE)
 
 typedef struct
 {
@@ -37,21 +27,11 @@ typedef struct
 } uart_judge_packet_t;
 
 _Static_assert(sizeof(float) == 4U && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "UART 协议要求小端 32 位浮点数");
-_Static_assert(sizeof(bool) == 1U, "UART 协议要求 bool 占 1 字节");
-_Static_assert(offsetof(uart_receive_cmd_t, data) == 8U, "UART 控制帧数据偏移不匹配");
-_Static_assert(offsetof(uart_receive_cmd_t, data.target_yaw) == 20U, "UART 控制帧目标朝向偏移不匹配");
-_Static_assert(offsetof(uart_receive_cmd_t, data.chassis_behavior) == 24U, "UART 控制帧行为字段偏移不匹配");
-_Static_assert(offsetof(uart_receive_cmd_t, data.gimabal_tar_angle) == 28U, "UART 控制帧云台角偏移不匹配");
-_Static_assert(sizeof(uart_receive_cmd_t) == 44U, "UART 控制帧大小不匹配");
-_Static_assert(offsetof(uart_receive_sentry_t, data) == 8U, "UART 哨兵帧数据偏移不匹配");
-_Static_assert(offsetof(uart_receive_sentry_t, eof) == 12U, "UART 哨兵帧尾偏移不匹配");
-_Static_assert(sizeof(uart_receive_sentry_t) == 16U, "UART 哨兵帧大小不匹配");
-_Static_assert(offsetof(uart_send_cmd_t, data) == 8U, "UART 状态帧数据偏移不匹配");
-_Static_assert(offsetof(uart_send_cmd_t, data.heading_state) == 18U, "UART 状态帧航向状态偏移不匹配");
-_Static_assert(offsetof(uart_send_cmd_t, eof) == 20U, "UART 状态帧尾偏移不匹配");
-_Static_assert(sizeof(uart_send_cmd_t) == UART_STATE_FRAME_SIZE, "UART 状态帧大小不匹配");
-_Static_assert(UART_CONTROL_FRAME_SIZE >= UART_RADAR_FRAME_SIZE, "接收拼帧缓冲须容纳 0x1004 雷达帧");
+_Static_assert(sizeof(sentry_cmd_t) == UART_SENTRY_PAYLOAD_SIZE, "UART 哨兵载荷大小不匹配");
 _Static_assert(sizeof(ground_robot_position_t) == 40U, "UART 地面机器人位置载荷大小不匹配");
+_Static_assert(UART_RX_MAX_FRAME_SIZE >= UART_SENTRY_FRAME_SIZE && UART_RX_MAX_FRAME_SIZE >= UART_RADAR_FRAME_SIZE,
+               "接收拼帧缓冲须容纳全部上位机下行帧");
+_Static_assert(UART_TX_BUFFER_SIZE >= UART_STATE_FRAME_SIZE, "发送缓冲须容纳底盘状态帧");
 
 static uint8_t dma_buffer[UART_RX_BUFFER_SIZE];
 uart_rx_t host_uart_rx = {
@@ -80,26 +60,71 @@ static const uart_judge_packet_t judge_packets[UART_JUDGE_PACKET_COUNT] = {
 };
 _Static_assert(sizeof(judge_packets) / sizeof(judge_packets[0]) == UART_JUDGE_PACKET_COUNT, "UART 裁判数据包数量不匹配");
 
-static uint8_t receive_frame[UART_CONTROL_FRAME_SIZE];
+static uint8_t receive_frame[UART_RX_MAX_FRAME_SIZE];
 static uint8_t receive_frame_length;
 static uint32_t last_receive_tick;
 static uart_receive_cmd_t received_command;
 static bool command_pending;
 static uart_radar_obs_t received_radar;
 static float chassis_yaw_rad;
-static float chassis_wz_rad_s;
-static uint8_t chassis_heading_state;
+static float chassis_wz;
 static uint8_t tx_buffer[UART_TX_BUFFER_SIZE];
 static uint32_t judge_sent_ticks[UART_JUDGE_PACKET_COUNT];
 static uint16_t judge_sent_mask;
 static uint8_t next_judge_packet;
 static uint32_t last_send_tick;
-static uint32_t last_state_send_tick;
+static uint32_t state_send_tick;
 static uint32_t tx_start_tick;
 static bool has_sent_packet;
 static bool has_sent_state;
 
-void uart_commun_update_imu(float yaw_rad, float yaw_rate_rad_s, uint8_t heading_state)
+/* USART1 帧尾 CRC16 查表值：反射多项式 0x8408（0x1021），初值 0xFFFF，参数与裁判链路一致。 */
+static const uint16_t crc16_table[256] = {
+    0x0000U, 0x1189U, 0x2312U, 0x329BU, 0x4624U, 0x57ADU, 0x6536U, 0x74BFU,
+    0x8C48U, 0x9DC1U, 0xAF5AU, 0xBED3U, 0xCA6CU, 0xDBE5U, 0xE97EU, 0xF8F7U,
+    0x1081U, 0x0108U, 0x3393U, 0x221AU, 0x56A5U, 0x472CU, 0x75B7U, 0x643EU,
+    0x9CC9U, 0x8D40U, 0xBFDBU, 0xAE52U, 0xDAEDU, 0xCB64U, 0xF9FFU, 0xE876U,
+    0x2102U, 0x308BU, 0x0210U, 0x1399U, 0x6726U, 0x76AFU, 0x4434U, 0x55BDU,
+    0xAD4AU, 0xBCC3U, 0x8E58U, 0x9FD1U, 0xEB6EU, 0xFAE7U, 0xC87CU, 0xD9F5U,
+    0x3183U, 0x200AU, 0x1291U, 0x0318U, 0x77A7U, 0x662EU, 0x54B5U, 0x453CU,
+    0xBDCBU, 0xAC42U, 0x9ED9U, 0x8F50U, 0xFBEFU, 0xEA66U, 0xD8FDU, 0xC974U,
+    0x4204U, 0x538DU, 0x6116U, 0x709FU, 0x0420U, 0x15A9U, 0x2732U, 0x36BBU,
+    0xCE4CU, 0xDFC5U, 0xED5EU, 0xFCD7U, 0x8868U, 0x99E1U, 0xAB7AU, 0xBAF3U,
+    0x5285U, 0x430CU, 0x7197U, 0x601EU, 0x14A1U, 0x0528U, 0x37B3U, 0x263AU,
+    0xDECDU, 0xCF44U, 0xFDDFU, 0xEC56U, 0x98E9U, 0x8960U, 0xBBFBU, 0xAA72U,
+    0x6306U, 0x728FU, 0x4014U, 0x519DU, 0x2522U, 0x34ABU, 0x0630U, 0x17B9U,
+    0xEF4EU, 0xFEC7U, 0xCC5CU, 0xDDD5U, 0xA96AU, 0xB8E3U, 0x8A78U, 0x9BF1U,
+    0x7387U, 0x620EU, 0x5095U, 0x411CU, 0x35A3U, 0x242AU, 0x16B1U, 0x0738U,
+    0xFFCFU, 0xEE46U, 0xDCDDU, 0xCD54U, 0xB9EBU, 0xA862U, 0x9AF9U, 0x8B70U,
+    0x8408U, 0x9581U, 0xA71AU, 0xB693U, 0xC22CU, 0xD3A5U, 0xE13EU, 0xF0B7U,
+    0x0840U, 0x19C9U, 0x2B52U, 0x3ADBU, 0x4E64U, 0x5FEDU, 0x6D76U, 0x7CFFU,
+    0x9489U, 0x8500U, 0xB79BU, 0xA612U, 0xD2ADU, 0xC324U, 0xF1BFU, 0xE036U,
+    0x18C1U, 0x0948U, 0x3BD3U, 0x2A5AU, 0x5EE5U, 0x4F6CU, 0x7DF7U, 0x6C7EU,
+    0xA50AU, 0xB483U, 0x8618U, 0x9791U, 0xE32EU, 0xF2A7U, 0xC03CU, 0xD1B5U,
+    0x2942U, 0x38CBU, 0x0A50U, 0x1BD9U, 0x6F66U, 0x7EEFU, 0x4C74U, 0x5DFDU,
+    0xB58BU, 0xA402U, 0x9699U, 0x8710U, 0xF3AFU, 0xE226U, 0xD0BDU, 0xC134U,
+    0x39C3U, 0x284AU, 0x1AD1U, 0x0B58U, 0x7FE7U, 0x6E6EU, 0x5CF5U, 0x4D7CU,
+    0xC60CU, 0xD785U, 0xE51EU, 0xF497U, 0x8028U, 0x91A1U, 0xA33AU, 0xB2B3U,
+    0x4A44U, 0x5BCDU, 0x6956U, 0x78DFU, 0x0C60U, 0x1DE9U, 0x2F72U, 0x3EFBU,
+    0xD68DU, 0xC704U, 0xF59FU, 0xE416U, 0x90A9U, 0x8120U, 0xB3BBU, 0xA232U,
+    0x5AC5U, 0x4B4CU, 0x79D7U, 0x685EU, 0x1CE1U, 0x0D68U, 0x3FF3U, 0x2E7AU,
+    0xE70EU, 0xF687U, 0xC41CU, 0xD595U, 0xA12AU, 0xB0A3U, 0x8238U, 0x93B1U,
+    0x6B46U, 0x7ACFU, 0x4854U, 0x59DDU, 0x2D62U, 0x3CEBU, 0x0E70U, 0x1FF9U,
+    0xF78FU, 0xE606U, 0xD49DU, 0xC514U, 0xB1ABU, 0xA022U, 0x92B9U, 0x8330U,
+    0x7BC7U, 0x6A4EU, 0x58D5U, 0x495CU, 0x3DE3U, 0x2C6AU, 0x1EF1U, 0x0F78U,
+};
+
+uint16_t uart_crc16(const uint8_t *data, uint16_t length)
+{
+    uint16_t crc = 0xFFFFU;
+    for (uint16_t index = 0U; index < length; index++)
+    {
+        crc = (uint16_t)((crc >> 8) ^ crc16_table[(crc ^ data[index]) & 0xFFU]);
+    }
+    return crc;
+}
+
+void uart_update_imu(float yaw_rad, float yaw_rate)
 {
     const int32_t previous_lock = osKernelLock();
     if (previous_lock < 0)
@@ -108,8 +133,7 @@ void uart_commun_update_imu(float yaw_rad, float yaw_rate_rad_s, uint8_t heading
     }
 
     chassis_yaw_rad = yaw_rad;
-    chassis_wz_rad_s = yaw_rate_rad_s;
-    chassis_heading_state = heading_state;
+    chassis_wz = yaw_rate;
     if (previous_lock == 0)
     {
         (void)osKernelRestoreLock(previous_lock);
@@ -156,10 +180,9 @@ static bool uart_transmit(uint16_t length, uint32_t now_tick)
 static bool uart_send_state(uint32_t now_tick)
 {
     static gimbal_data_t gimbal_feedback;
-    const bool gimbal_online = can_commun_read_gimbal_data(&gimbal_feedback);
+    const bool gimbal_online = can_read_gimbal(&gimbal_feedback);
     float yaw_rad;
     float wz_rad_s;
-    uint8_t heading_state;
 
     const int32_t previous_lock = osKernelLock();
     if (previous_lock < 0)
@@ -167,37 +190,33 @@ static bool uart_send_state(uint32_t now_tick)
         return false;
     }
     yaw_rad = chassis_yaw_rad;
-    wz_rad_s = chassis_wz_rad_s;
-    heading_state = chassis_heading_state;
+    wz_rad_s = chassis_wz;
     if (previous_lock == 0)
     {
         (void)osKernelRestoreLock(previous_lock);
     }
 
-    /* 逐字段序列化 24 字节 0x1001，显式清零保留字节，避免结构体填充字节外泄。 */
-    const uint32_t header = UART_STATE_FRAME_HEADER;
-    memcpy(&tx_buffer[0], &header, sizeof(header));
+    tx_buffer[0] = UART_FRAME_SOF;
+    tx_buffer[1] = UART_STATE_PAYLOAD_SIZE;
+    tx_buffer[2] = (uint8_t)UART_CMD_ID_STATE;
+    tx_buffer[3] = (uint8_t)(UART_CMD_ID_STATE >> 8U);
     memcpy(&tx_buffer[4], &now_tick, sizeof(now_tick));
     memcpy(&tx_buffer[8], &yaw_rad, sizeof(yaw_rad));
     memcpy(&tx_buffer[12], &wz_rad_s, sizeof(wz_rad_s));
     tx_buffer[16] = (gimbal_online && gimbal_feedback.pitch_status) ? 1U : 0U;
-    tx_buffer[17] = (gimbal_online && gimbal_feedback.energy_mechanis_done) ? 1U : 0U;
-    tx_buffer[18] = heading_state;
-    tx_buffer[19] = 0U;
-    tx_buffer[20] = 0xA5U;
-    tx_buffer[21] = 0U;
-    tx_buffer[22] = 0U;
-    tx_buffer[23] = 0U;
+    const uint16_t frame_crc = uart_crc16(tx_buffer, UART_STATE_FRAME_SIZE - UART_FRAME_CRC_SIZE);
+    tx_buffer[UART_STATE_FRAME_SIZE - 2U] = (uint8_t)frame_crc;
+    tx_buffer[UART_STATE_FRAME_SIZE - 1U] = (uint8_t)(frame_crc >> 8U);
     if (!uart_transmit(UART_STATE_FRAME_SIZE, now_tick))
     {
         return false;
     }
-    last_state_send_tick = now_tick;
+    state_send_tick = now_tick;
     has_sent_state = true;
     return true;
 }
 
-static bool uart_send_judge_data(uint32_t now_tick, uint8_t index)
+static bool uart_send_judge(uint32_t now_tick, uint8_t index)
 {
     const uart_judge_packet_t *packet = &judge_packets[index];
     const uint16_t sent_bit = (uint16_t)(1U << index);
@@ -218,19 +237,23 @@ static bool uart_send_judge_data(uint32_t now_tick, uint8_t index)
         return false;
     }
 
-    tx_buffer[0] = 0x5AU;
+    tx_buffer[0] = UART_FRAME_SOF;
     tx_buffer[1] = packet->length;
     tx_buffer[2] = (uint8_t)packet->command_id;
     tx_buffer[3] = (uint8_t)(packet->command_id >> 8U);
     memcpy(&tx_buffer[4], &now_tick, sizeof(now_tick));
     memcpy(&tx_buffer[8], (const uint8_t *)&judge_data + packet->offset, packet->length);
-    tx_buffer[8U + packet->length] = 0xA5U;
     if (previous_lock == 0)
     {
         (void)osKernelRestoreLock(previous_lock);
     }
 
-    if (!uart_transmit((uint16_t)(sizeof(uart_frame_header_t) + sizeof(now_tick) + packet->length + 1U), now_tick))
+    const uint16_t frame_length = (uint16_t)(UART_FRAME_OVERHEAD + packet->length);
+    const uint16_t frame_crc = uart_crc16(tx_buffer, frame_length - UART_FRAME_CRC_SIZE);
+    tx_buffer[frame_length - 2U] = (uint8_t)frame_crc;
+    tx_buffer[frame_length - 1U] = (uint8_t)(frame_crc >> 8U);
+
+    if (!uart_transmit(frame_length, now_tick))
     {
         return false;
     }
@@ -253,7 +276,7 @@ void uart_send_update(uint32_t now_tick)
         }
         return;
     }
-    if (!has_sent_state || now_tick - last_state_send_tick >= UART_STATE_SEND_INTERVAL_MS)
+    if (!has_sent_state || now_tick - state_send_tick >= UART_STATE_SEND_INTERVAL_MS)
     {
         (void)uart_send_state(now_tick);
         return;
@@ -262,7 +285,7 @@ void uart_send_update(uint32_t now_tick)
     for (uint8_t checked = 0U; checked < UART_JUDGE_PACKET_COUNT; checked++)
     {
         const uint8_t index = (uint8_t)((next_judge_packet + checked) % UART_JUDGE_PACKET_COUNT);
-        if (uart_send_judge_data(now_tick, index))
+        if (uart_send_judge(now_tick, index))
         {
             next_judge_packet = (uint8_t)((index + 1U) % UART_JUDGE_PACKET_COUNT);
             return;
@@ -274,48 +297,67 @@ void uart_send_update(uint32_t now_tick)
     }
 }
 
-static uint8_t frame_size_for_header(uint32_t frame_header)
+static uint8_t expected_frame_size(const uint8_t *header)
 {
-    if (frame_header == UART_CONTROL_FRAME_HEADER)
+    if (header[0] != UART_FRAME_SOF)
+    {
+        return 0U;
+    }
+
+    const uint8_t payload_length = header[1];
+    const uint16_t cmd_id = (uint16_t)header[2] | (uint16_t)((uint16_t)header[3] << 8U);
+    if (cmd_id == UART_CMD_ID_CONTROL && payload_length == UART_CONTROL_PAYLOAD_SIZE)
     {
         return UART_CONTROL_FRAME_SIZE;
     }
-    if (frame_header == UART_SENTRY_FRAME_HEADER)
+    if (cmd_id == UART_CMD_ID_SENTRY && payload_length == UART_SENTRY_PAYLOAD_SIZE)
     {
         return UART_SENTRY_FRAME_SIZE;
     }
-    if (frame_header == UART_RADAR_FRAME_HEADER)
+    if (cmd_id == UART_CMD_ID_RADAR && payload_length == UART_RADAR_PAYLOAD_SIZE)
     {
         return UART_RADAR_FRAME_SIZE;
     }
     return 0U;
 }
 
-static bool process_frame(bool *radar_received)
+static bool process_frame(uint32_t now_tick, bool *radar_received)
 {
-    uint32_t frame_header;
-    memcpy(&frame_header, receive_frame, sizeof(frame_header));
-    const uint8_t frame_size = frame_size_for_header(frame_header);
+    const uint8_t frame_size = expected_frame_size(receive_frame);
     uint8_t consumed = 1U;
 
-    if (frame_size != 0U && receive_frame_length >= frame_size)
+    /* CRC16 覆盖 SOF 到载荷末；失败时 consumed 保持 1，保留坏帧中可能包含的下一帧同步字。 */
+    if (frame_size != 0U && receive_frame_length >= frame_size
+        && uart_crc16(receive_frame, (uint16_t)(frame_size - UART_FRAME_CRC_SIZE))
+               == (uint16_t)(receive_frame[frame_size - UART_FRAME_CRC_SIZE]
+                             | ((uint16_t)receive_frame[frame_size - 1U] << 8U)))
     {
-        if (frame_header == UART_CONTROL_FRAME_HEADER)
+        const uint16_t cmd_id = (uint16_t)receive_frame[2] | (uint16_t)((uint16_t)receive_frame[3] << 8U);
+        if (cmd_id == UART_CMD_ID_CONTROL)
         {
-            const bool valid = receive_frame[offsetof(uart_receive_cmd_t, eof)] == 0xA5U
-                && receive_frame[offsetof(uart_receive_cmd_t, data.chassis_behavior)] <= UART_CHASSIS_BEHAVIOR_MAX
-                && receive_frame[offsetof(uart_receive_cmd_t, data.chassis_behavior)] != 5U
-                && receive_frame[offsetof(uart_receive_cmd_t, data.chassis_behavior)] != 6U
-                && receive_frame[offsetof(uart_receive_cmd_t, data.pitch_cmd)] <= 1U
-                && receive_frame[offsetof(uart_receive_cmd_t, data.gimabal_model)] <= 2U
-                && receive_frame[offsetof(uart_receive_cmd_t, data.activate_energy)] <= 1U;
+            /* 0x1002 整帧 33 B：载荷 23 B 紧凑排列，依次为 vx/vy/wz(8..19)、chassis_spin(20)、pitch_cmd(21)、
+             * gimbal_model(22)、tar_angle(23..26)、pat_angle(27..30)，CRC16 位于 31..32。 */
+            const bool valid = receive_frame[20] <= 1U
+                && receive_frame[21] <= 3U
+                && receive_frame[22] <= 2U;
             if (valid)
             {
+                uart_receive_cmd_t parsed;
+                memcpy(&parsed.frame_timestamp, &receive_frame[4], sizeof(parsed.frame_timestamp));
+                memcpy(&parsed.data.vx, &receive_frame[8], sizeof(parsed.data.vx));
+                memcpy(&parsed.data.vy, &receive_frame[12], sizeof(parsed.data.vy));
+                memcpy(&parsed.data.wz, &receive_frame[16], sizeof(parsed.data.wz));
+                parsed.data.chassis_spin = receive_frame[20] != 0U;
+                parsed.data.pitch_cmd = receive_frame[21];
+                parsed.data.gimbal_model = receive_frame[22];
+                memcpy(&parsed.data.gimbal_tar_angle, &receive_frame[23], sizeof(parsed.data.gimbal_tar_angle));
+                memcpy(&parsed.data.gimbal_pat_angle, &receive_frame[27], sizeof(parsed.data.gimbal_pat_angle));
+
                 const int32_t previous_lock = osKernelLock();
                 /* 任务上下文契约被破坏时不发布命令，但整帧仍按已消费处理，保持解析同步。 */
                 if (previous_lock >= 0)
                 {
-                    memcpy(&received_command, receive_frame, sizeof(received_command));
+                    received_command = parsed;
                     command_pending = true;
                     if (previous_lock == 0)
                     {
@@ -323,46 +365,46 @@ static bool process_frame(bool *radar_received)
                     }
                 }
 
-                gimbal_active_t active = {
-                    .pitch_cmd = receive_frame[offsetof(uart_receive_cmd_t, data.pitch_cmd)] != 0U,
-                    .gimabal_model = receive_frame[offsetof(uart_receive_cmd_t, data.gimabal_model)],
-                    .activate_energy = receive_frame[offsetof(uart_receive_cmd_t, data.activate_energy)] != 0U,
-                };
-                memcpy(&active.gimabal_tar_angle, &receive_frame[offsetof(uart_receive_cmd_t, data.gimabal_tar_angle)], sizeof(active.gimabal_tar_angle));
-                memcpy(&active.gimabal_pat_angle, &receive_frame[offsetof(uart_receive_cmd_t, data.gimabal_pat_angle)], sizeof(active.gimabal_pat_angle));
-                if (isfinite(active.gimabal_tar_angle) && isfinite(active.gimabal_pat_angle))
+                if (isfinite(parsed.data.gimbal_tar_angle) && isfinite(parsed.data.gimbal_pat_angle))
                 {
-                    can_commun_update_gimbal_active(&active);
+                    const gimbal_active_t active = {
+                        .pitch_cmd = parsed.data.pitch_cmd,
+                        .gimabal_model = parsed.data.gimbal_model,
+                        .gimabal_tar_angle = parsed.data.gimbal_tar_angle,
+                        .gimabal_pat_angle = parsed.data.gimbal_pat_angle,
+                    };
+                    can_update_gimbal(&active);
                 }
                 consumed = frame_size;
             }
         }
-        else if (frame_header == UART_SENTRY_FRAME_HEADER)
+        else if (cmd_id == UART_CMD_ID_SENTRY)
         {
-            if (receive_frame[offsetof(uart_receive_sentry_t, eof)] == 0xA5U)
-            {
-                sentry_cmd_t sentry_command;
-                memcpy(&sentry_command, &receive_frame[offsetof(uart_receive_sentry_t, data)], sizeof(sentry_command));
-                judge_send_sentry(&sentry_command);
-                consumed = frame_size;
-            }
+            sentry_cmd_t sentry_command;
+            memcpy(&sentry_command, &receive_frame[8], sizeof(sentry_command));
+            judge_send_sentry(&sentry_command);
+            consumed = frame_size;
         }
-        else if (frame_header == UART_RADAR_FRAME_HEADER)
+        else if (cmd_id == UART_CMD_ID_RADAR)
         {
-            /* 0x1004 固定 14 字节：header(0..3)、timestamp(4..7)、yaw_rad(8..11)、valid(12)、eof(13)。 */
-            if (receive_frame[13] == 0xA5U && receive_frame[12] <= 1U)
+            /* 0x1004 紧凑 17 B：0x5A | 7 | 0x1004(LE) | timestamp(4..7) | yaw_rad(8..11) | age_ms(12..13) | valid(14) | crc16(15..16)。
+             * 帧头 timestamp 为上位机本地时间，不参与跨系统历元比较；按底盘本地接收时刻与 age_ms 折算采样时刻。 */
+            if (receive_frame[14] <= 1U)
             {
-                const bool radar_valid = receive_frame[12] != 0U;
+                const bool raw_valid = receive_frame[14] != 0U;
                 float yaw_rad;
+                uint16_t age_ms;
                 memcpy(&yaw_rad, &receive_frame[8], sizeof(yaw_rad));
-                if (!radar_valid || isfinite(yaw_rad))
+                memcpy(&age_ms, &receive_frame[12], sizeof(age_ms));
+                if (!raw_valid || isfinite(yaw_rad))
                 {
-                    uint32_t timestamp;
-                    memcpy(&timestamp, &receive_frame[4], sizeof(timestamp));
+                    const bool radar_valid = raw_valid && (age_ms != UART_RADAR_AGE_INVALID);
+                    const uint32_t sample_tick = radar_valid
+                        ? (now_tick - (uint32_t)age_ms - UART_RADAR_RX_DELAY_MS) : now_tick;
                     const int32_t previous_lock = osKernelLock();
                     if (previous_lock >= 0)
                     {
-                        received_radar.timestamp = timestamp;
+                        received_radar.timestamp = sample_tick;
                         received_radar.yaw_rad = radar_valid ? yaw_rad : 0.0f;
                         received_radar.valid = radar_valid;
                         if (++received_radar.seq == 0U)
@@ -383,7 +425,7 @@ static bool process_frame(bool *radar_received)
 
     receive_frame_length -= consumed;
     memmove(receive_frame, &receive_frame[consumed], receive_frame_length);
-    /* 所有协议帧长均大于 1，整帧被消费即表示本帧通过校验。 */
+    /* 所有协议帧长均大于 1，整帧被消费即表示本帧通过 CRC 校验。 */
     return consumed != 1U;
 }
 
@@ -407,16 +449,14 @@ bool uart_receive_process(uint32_t now_tick, uint32_t frame_timeout_ticks, bool 
     for (uint16_t index = 0U; index < length; index++)
     {
         receive_frame[receive_frame_length++] = received_data[index];
-        while (receive_frame_length >= sizeof(uint32_t))
+        while (receive_frame_length >= 4U)
         {
-            uint32_t frame_header;
-            memcpy(&frame_header, receive_frame, sizeof(frame_header));
-            const uint8_t frame_size = frame_size_for_header(frame_header);
+            const uint8_t frame_size = expected_frame_size(receive_frame);
             if (frame_size != 0U && receive_frame_length < frame_size)
             {
                 break;
             }
-            if (process_frame(radar_received))
+            if (process_frame(now_tick, radar_received))
             {
                 valid_frame_received = true;
             }
@@ -450,7 +490,7 @@ bool uart_read_command(uart_receive_cmd_t *command)
     return available;
 }
 
-bool uart_read_radar_obs(uart_radar_obs_t *obs)
+bool uart_read_radar(uart_radar_obs_t *obs)
 {
     const int32_t previous_lock = osKernelLock();
     if (previous_lock < 0)

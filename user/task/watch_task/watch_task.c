@@ -23,9 +23,9 @@ void Watchdog_Task(void *argument)
 
     for (;;)
     {
-        const bool remote_expired = watchdog_control_is_expired(WATCH_REMOTE);
-        const bool imu_expired = watchdog_control_is_expired(WATCH_IMU);
-        const bool host_expired = watchdog_control_is_expired(WATCH_HOST);
+        const bool remote_expired = watchdog_is_expired(WATCH_REMOTE);
+        const bool imu_expired = watchdog_is_expired(WATCH_IMU);
+        const bool host_expired = watchdog_is_expired(WATCH_HOST);
 
         /* 遥控链路超时的清零与安全行为由 remote_task 处理，此处只驱动指示灯 */
         board_led_set(BOARD_LED_BLUE, !remote_expired);

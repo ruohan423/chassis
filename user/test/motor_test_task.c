@@ -87,7 +87,7 @@ void MotorTest_Task(void *argument)
     rm6623_feedback = (RM6623_TypeDef){0};
     dm4310_feedback = (DM4310_TypeDef){0};
 
-    user_can_register_rx_callback(motor_config.can_handle, receive_motor_feedback);
+    user_can_callback(motor_config.can_handle, receive_motor_feedback);
 
     while (!user_can_start(motor_config.can_handle))
     {
