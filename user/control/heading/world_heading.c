@@ -26,6 +26,9 @@ typedef struct
     float yaw_rad;
 } imu_history_sample_t;
 
+imu_data_t imu_data;
+world_heading_t world_heading_data;
+
 static imu_history_sample_t imu_history[IMU_HISTORY_CAPACITY];
 static uint8_t imu_history_head;
 static uint8_t imu_history_count;
@@ -49,6 +52,11 @@ static bool interpolate_imu_history(uint32_t target_tick, float *out_yaw_rad);
 static bool gimbal_step_ok(const gimbal_sample_t *prev, const gimbal_sample_t *cur);
 static bool interpolate_gimbal_history(uint32_t target_tick, float *out_theta_bg);
 
+bool imu_is_fresh(uint32_t now_tick)
+{
+    return imu_data.valid && now_tick - imu_data.tick < IMU_SAMPLE_TIMEOUT_MS;
+}
+
 void world_heading_nav(bool nav_online)
 {
     const int32_t previous_lock = osKernelLock();
@@ -64,11 +72,10 @@ void world_heading_nav(bool nav_online)
     }
 }
 
-void world_heading_update(uint32_t now_tick, float raw_imu_yaw, float yaw_rate,
-                          bool raw_imu_valid, world_heading_snapshot_t *snapshot)
+void world_heading_update(float raw_yaw_rad, float yaw_rate, uint32_t now_tick)
 {
-    bool imu_valid = raw_imu_valid && isfinite(raw_imu_yaw) && isfinite(yaw_rate);
-    float imu_yaw = 0.0f;
+    bool imu_valid = isfinite(raw_yaw_rad) && isfinite(yaw_rate);
+    const float imu_yaw = imu_valid ? angle_wrap(raw_yaw_rad) : 0.0f;
 
     if (!imu_valid)
     {
@@ -77,7 +84,6 @@ void world_heading_update(uint32_t now_tick, float raw_imu_yaw, float yaw_rate,
     }
     else
     {
-        imu_yaw = angle_wrap(raw_imu_yaw);
         const uint32_t dt_ms = now_tick - prev_imu_tick;
         const float max_delta = WORLD_HEADING_MAX_IMU_RATE_RAD_S * (float)(dt_ms > 0U ? dt_ms : 1U) * 0.001f
             + WORLD_HEADING_IMU_JUMP_MARGIN_RAD;
@@ -144,11 +150,22 @@ void world_heading_update(uint32_t now_tick, float raw_imu_yaw, float yaw_rate,
         fuse_radar_observation(now_tick, yaw_rate, align_ready);
     }
 
-    snapshot->imu_yaw_rad = imu_valid ? imu_yaw : 0.0f;
-    snapshot->world_yaw_rad = aligned ? angle_wrap(imu_yaw + yaw_offset_rad) : snapshot->imu_yaw_rad;
-    snapshot->yaw_rate = imu_valid ? yaw_rate : 0.0f;
-    snapshot->imu_valid = imu_valid;
-    snapshot->aligned = aligned;
+    const float out_world_yaw = aligned ? angle_wrap(imu_yaw + yaw_offset_rad) : 0.0f;
+    const int32_t publish_lock = osKernelLock();
+    if (publish_lock >= 0)
+    {
+        /* 最终校验结果、样本时刻和世界系结果一次交接，消费者不读取校验前的姿态。 */
+        imu_data.yaw_rad = imu_valid ? imu_yaw : 0.0f;
+        imu_data.yaw_rate = imu_valid ? yaw_rate : 0.0f;
+        imu_data.tick = now_tick;
+        imu_data.valid = imu_valid;
+        world_heading_data.world_yaw_rad = out_world_yaw;
+        world_heading_data.aligned = aligned;
+        if (publish_lock == 0)
+        {
+            (void)osKernelRestoreLock(publish_lock);
+        }
+    }
 }
 
 static void fuse_radar_observation(uint32_t now_tick, float yaw_rate, bool align_ready)
