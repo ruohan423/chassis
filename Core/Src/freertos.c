@@ -86,14 +86,14 @@ const osThreadAttr_t chassis_task_attributes = {
 osThreadId_t cancom_taskHandle;
 const osThreadAttr_t cancom_task_attributes = {
   .name = "cancom_task",
-  .stack_size = 128 * 4,
+  .stack_size = 256 * 4,
   .priority = (osPriority_t) osPriorityNormal,
 };
 /* Definitions for uartcom_task */
 osThreadId_t uartcom_taskHandle;
 const osThreadAttr_t uartcom_task_attributes = {
   .name = "uartcom_task",
-  .stack_size = 128 * 4,
+  .stack_size = 256 * 4,
   .priority = (osPriority_t) osPriorityLow,
 };
 /* Definitions for RemoteSem */

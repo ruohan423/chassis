@@ -8,9 +8,6 @@
 // 创建日期：2026/10/7。
 //
 #include "ins_task.h"
-#include "can_commun.h"
-#include "chassis_port.h"
-#include "uart_commun.h"
 #include "world_heading.h"
 
 #include <math.h>
@@ -80,26 +77,13 @@ void INS_Task(void *argument)
 
         static float euler_degrees[3];
         static float current_gyro_bias[CAL_AXES];
-        static world_heading_snapshot_t heading_snapshot;
 
         quat_to_euler(attitude_quaternion, euler_degrees);
         (void)getBiasEstimate(current_gyro_bias);
         const float gyro_z = imu_gyro[2] - current_gyro_bias[2];
-        const float yaw_rad = euler_degrees[2] * 0.01745329252f;
-        const float quat_norm_sq = attitude_quaternion[0] * attitude_quaternion[0]
-            + attitude_quaternion[1] * attitude_quaternion[1]
-            + attitude_quaternion[2] * attitude_quaternion[2]
-            + attitude_quaternion[3] * attitude_quaternion[3];
-        const bool raw_imu_valid = isfinite(yaw_rad) && isfinite(gyro_z) && quat_norm_sq > 0.25f;
+        const float raw_yaw_rad = euler_degrees[2] * 0.01745329252f;
 
-        world_heading_update(now_tick, yaw_rad, gyro_z, raw_imu_valid, &heading_snapshot);
-
-        chassis_port_imu(heading_snapshot.imu_yaw_rad, heading_snapshot.world_yaw_rad,
-                         heading_snapshot.yaw_rate, heading_snapshot.imu_valid,
-                         heading_snapshot.aligned);
-        uart_update_imu(heading_snapshot.world_yaw_rad, heading_snapshot.yaw_rate);
-        /* 0x312 恒为底盘本地 IMU 航向。 */
-        can_update_imu(heading_snapshot.imu_yaw_rad);
+        world_heading_update(raw_yaw_rad, gyro_z, now_tick);
 
         next_tick += 1U;
         osDelayUntil(next_tick);

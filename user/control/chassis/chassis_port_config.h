@@ -3,8 +3,7 @@
 
 /* 底盘硬件适配配置，固定为左前、左后、右后、右前；四个 ID 须属于同一四电机控制组。 */
 
-/* 轮电机总线与接线。 */
-#define CHASSIS_CAN_BUS                   2U      /* 电机总线，1 为 CAN1、2 为 CAN2 */
+/* 轮电机固定使用 CAN1，以下配置电机接线。 */
 #define CHASSIS_MOTOR_COUNT               4U      /* 轮电机数量，四轮控制器固定为 4 */
 #define CHASSIS_MOTOR_FIRST_ID            1U      /* 四电机控制组起始编号，当前为 1 */
 #define CHASSIS_MOTOR_COMMAND_ID          0x200U  /* 四轮电流指令标准帧标识 */
@@ -21,7 +20,7 @@
 
 /* 电机与电调规格：四个同型号、同减速比的 M3508 + C620。 */
 #define CHASSIS_MOTOR_KA_NM_PER_A          0.0156f   /* 转子侧力矩常数，单位 Nm/A，不含减速比 */
-#define CHASSIS_MOTOR_REDUCTION_RATIO      19.0f     /* 电机侧转速与轮侧转速之比，须按实际减速箱核对 */
+#define CHASSIS_MOTOR_REDUCTION_RATIO      (268.0f / 17.0f) /* 电机侧转速与轮侧转速之比，实际减速箱 268:17 */
 #define CHASSIS_MOTOR_CURRENT_FULL_SCALE_A 20.0f     /* 协议满量程电流，单位 A */
 #define CHASSIS_MOTOR_COMMAND_FULL_SCALE   16384.0f  /* 协议满量程原始指令 */
 #define CHASSIS_MOTOR_CURRENT_LIMIT_A      20.0f     /* 单轮电流上限，单位 A，不大于协议满量程 */

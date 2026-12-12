@@ -5,6 +5,9 @@
 #include <string.h>
 
 #include "can_commun.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "world_heading.h"
 #include "judge.h"
 #include "usart.h"
 
@@ -17,6 +20,7 @@
 #define UART_JUDGE_PACKET_COUNT         16U
 #define UART_JUDGE_PACKET_MAX_DATA_SIZE sizeof(ground_robot_position_t)
 #define UART_TX_BUFFER_SIZE             (UART_FRAME_OVERHEAD + UART_JUDGE_PACKET_MAX_DATA_SIZE)
+#define UART_SENTRY_ACTIVATE_MASK       0x01000000U /* 0x0120 bit24：确认使能量机关进入激活状态 */
 
 typedef struct
 {
@@ -66,8 +70,6 @@ static uint32_t last_receive_tick;
 static uart_receive_cmd_t received_command;
 static bool command_pending;
 static uart_radar_obs_t received_radar;
-static float chassis_yaw_rad;
-static float chassis_wz;
 static uint8_t tx_buffer[UART_TX_BUFFER_SIZE];
 static uint32_t judge_sent_ticks[UART_JUDGE_PACKET_COUNT];
 static uint16_t judge_sent_mask;
@@ -77,6 +79,7 @@ static uint32_t state_send_tick;
 static uint32_t tx_start_tick;
 static bool has_sent_packet;
 static bool has_sent_state;
+static bool tx_abort_pending;
 
 /* USART1 帧尾 CRC16 查表值：反射多项式 0x8408（0x1021），初值 0xFFFF，参数与裁判链路一致。 */
 static const uint16_t crc16_table[256] = {
@@ -124,49 +127,14 @@ uint16_t uart_crc16(const uint8_t *data, uint16_t length)
     return crc;
 }
 
-void uart_update_imu(float yaw_rad, float yaw_rate)
-{
-    const int32_t previous_lock = osKernelLock();
-    if (previous_lock < 0)
-    {
-        return;
-    }
-
-    chassis_yaw_rad = yaw_rad;
-    chassis_wz = yaw_rate;
-    if (previous_lock == 0)
-    {
-        (void)osKernelRestoreLock(previous_lock);
-    }
-}
-
 void uart_commun_reset(void)
 {
     receive_frame_length = 0U;
-    const int32_t previous_lock = osKernelLock();
-    if (previous_lock < 0)
-    {
-        return;
-    }
-    command_pending = false;
-    if (previous_lock == 0)
-    {
-        (void)osKernelRestoreLock(previous_lock);
-    }
 }
 
 static bool uart_transmit(uint16_t length, uint32_t now_tick)
 {
-    if (huart1.gState != HAL_UART_STATE_READY)
-    {
-        if (now_tick - tx_start_tick >= 50U)
-        {
-            (void)HAL_UART_AbortTransmit(&huart1);
-        }
-        return false;
-    }
-
-    if (HAL_UART_Transmit_DMA(&huart1, tx_buffer, length) != HAL_OK)
+    if (uart_tx_start(&huart1, tx_buffer, length) != HAL_OK)
     {
         return false;
     }
@@ -179,8 +147,11 @@ static bool uart_transmit(uint16_t length, uint32_t now_tick)
 
 static bool uart_send_state(uint32_t now_tick)
 {
-    static gimbal_data_t gimbal_feedback;
-    const bool gimbal_online = can_read_gimbal(&gimbal_feedback);
+    taskENTER_CRITICAL();
+    const uint32_t gimbal_tick = osKernelGetTickCount();
+    const uint32_t feedback_tick = gimbal_data.tick;
+    const bool pitch_status = gimbal_data.online && gimbal_data.pitch_status;
+    taskEXIT_CRITICAL();
     float yaw_rad;
     float wz_rad_s;
 
@@ -189,8 +160,17 @@ static bool uart_send_state(uint32_t now_tick)
     {
         return false;
     }
-    yaw_rad = chassis_yaw_rad;
-    wz_rad_s = chassis_wz;
+    if (!imu_is_fresh(now_tick))
+    {
+        if (previous_lock == 0)
+        {
+            (void)osKernelRestoreLock(previous_lock);
+        }
+        /* 现有协议没有姿态有效位，无效或过期时不发状态帧，裁判转发仍继续。 */
+        return false;
+    }
+    yaw_rad = world_heading_data.aligned ? world_heading_data.world_yaw_rad : imu_data.yaw_rad;
+    wz_rad_s = imu_data.yaw_rate;
     if (previous_lock == 0)
     {
         (void)osKernelRestoreLock(previous_lock);
@@ -203,7 +183,7 @@ static bool uart_send_state(uint32_t now_tick)
     memcpy(&tx_buffer[4], &now_tick, sizeof(now_tick));
     memcpy(&tx_buffer[8], &yaw_rad, sizeof(yaw_rad));
     memcpy(&tx_buffer[12], &wz_rad_s, sizeof(wz_rad_s));
-    tx_buffer[16] = (gimbal_online && gimbal_feedback.pitch_status) ? 1U : 0U;
+    tx_buffer[16] = (pitch_status && gimbal_tick - feedback_tick <= CAN_COMMUN_GIMBAL_TIMEOUT_MS) ? 1U : 0U;
     const uint16_t frame_crc = uart_crc16(tx_buffer, UART_STATE_FRAME_SIZE - UART_FRAME_CRC_SIZE);
     tx_buffer[UART_STATE_FRAME_SIZE - 2U] = (uint8_t)frame_crc;
     tx_buffer[UART_STATE_FRAME_SIZE - 1U] = (uint8_t)(frame_crc >> 8U);
@@ -268,30 +248,38 @@ void uart_send_update(uint32_t now_tick)
     {
         return;
     }
-    if (huart1.gState != HAL_UART_STATE_READY)
+    /* gState 在 DMA 错误后可提前 READY；组帧前必须确认 Stream 和 DMAT 都已释放。 */
+    if (tx_abort_pending || huart1.gState != HAL_UART_STATE_READY
+        || (huart1.hdmatx->Instance->CR & DMA_SxCR_EN) != 0U
+        || (huart1.Instance->CR3 & USART_CR3_DMAT) != 0U)
     {
         if (now_tick - tx_start_tick >= 50U)
         {
-            (void)HAL_UART_AbortTransmit(&huart1);
+            tx_abort_pending = HAL_UART_AbortTransmit(&huart1) != HAL_OK
+                || (huart1.hdmatx->Instance->CR & DMA_SxCR_EN) != 0U;
         }
         return;
     }
     if (!has_sent_state || now_tick - state_send_tick >= UART_STATE_SEND_INTERVAL_MS)
     {
-        (void)uart_send_state(now_tick);
-        return;
+        if (uart_send_state(now_tick))
+        {
+            return;
+        }
     }
 
     for (uint8_t checked = 0U; checked < UART_JUDGE_PACKET_COUNT; checked++)
     {
+        if (huart1.gState != HAL_UART_STATE_READY
+            || (huart1.hdmatx->Instance->CR & DMA_SxCR_EN) != 0U
+            || (huart1.Instance->CR3 & USART_CR3_DMAT) != 0U)
+        {
+            return;
+        }
         const uint8_t index = (uint8_t)((next_judge_packet + checked) % UART_JUDGE_PACKET_COUNT);
         if (uart_send_judge(now_tick, index))
         {
             next_judge_packet = (uint8_t)((index + 1U) % UART_JUDGE_PACKET_COUNT);
-            return;
-        }
-        if (huart1.gState != HAL_UART_STATE_READY)
-        {
             return;
         }
     }
@@ -342,22 +330,25 @@ static bool process_frame(uint32_t now_tick, bool *radar_received)
                 && receive_frame[22] <= 2U;
             if (valid)
             {
-                uart_receive_cmd_t parsed;
-                memcpy(&parsed.frame_timestamp, &receive_frame[4], sizeof(parsed.frame_timestamp));
-                memcpy(&parsed.data.vx, &receive_frame[8], sizeof(parsed.data.vx));
-                memcpy(&parsed.data.vy, &receive_frame[12], sizeof(parsed.data.vy));
-                memcpy(&parsed.data.wz, &receive_frame[16], sizeof(parsed.data.wz));
-                parsed.data.chassis_spin = receive_frame[20] != 0U;
-                parsed.data.pitch_cmd = receive_frame[21];
-                parsed.data.gimbal_model = receive_frame[22];
-                memcpy(&parsed.data.gimbal_tar_angle, &receive_frame[23], sizeof(parsed.data.gimbal_tar_angle));
-                memcpy(&parsed.data.gimbal_pat_angle, &receive_frame[27], sizeof(parsed.data.gimbal_pat_angle));
+                float vx;
+                float vy;
+                float wz;
+                float tar_angle;
+                float pat_angle;
+                memcpy(&vx, &receive_frame[8], sizeof(vx));
+                memcpy(&vy, &receive_frame[12], sizeof(vy));
+                memcpy(&wz, &receive_frame[16], sizeof(wz));
+                memcpy(&tar_angle, &receive_frame[23], sizeof(tar_angle));
+                memcpy(&pat_angle, &receive_frame[27], sizeof(pat_angle));
 
                 const int32_t previous_lock = osKernelLock();
                 /* 任务上下文契约被破坏时不发布命令，但整帧仍按已消费处理，保持解析同步。 */
                 if (previous_lock >= 0)
                 {
-                    received_command = parsed;
+                    received_command.vx = vx;
+                    received_command.vy = vy;
+                    received_command.wz = wz;
+                    received_command.chassis_spin = receive_frame[20] != 0U;
                     command_pending = true;
                     if (previous_lock == 0)
                     {
@@ -365,13 +356,13 @@ static bool process_frame(uint32_t now_tick, bool *radar_received)
                     }
                 }
 
-                if (isfinite(parsed.data.gimbal_tar_angle) && isfinite(parsed.data.gimbal_pat_angle))
+                if (isfinite(tar_angle) && isfinite(pat_angle))
                 {
                     const gimbal_active_t active = {
-                        .pitch_cmd = parsed.data.pitch_cmd,
-                        .gimabal_model = parsed.data.gimbal_model,
-                        .gimabal_tar_angle = parsed.data.gimbal_tar_angle,
-                        .gimabal_pat_angle = parsed.data.gimbal_pat_angle,
+                        .pitch_cmd = receive_frame[21],
+                        .gimabal_model = receive_frame[22],
+                        .gimabal_tar_angle = tar_angle,
+                        .gimabal_pat_angle = pat_angle,
                     };
                     can_update_gimbal(&active);
                 }
@@ -382,6 +373,15 @@ static bool process_frame(uint32_t now_tick, bool *radar_received)
         {
             sentry_cmd_t sentry_command;
             memcpy(&sentry_command, &receive_frame[8], sizeof(sentry_command));
+            /* 云台 0x320 请求开启裁判系统时强制置开符位；链路超时后只用上位机原值。 */
+            taskENTER_CRITICAL();
+            const bool gimbal_enable = gimbal_data.online && gimbal_data.energy_mechanis_done
+                && osKernelGetTickCount() - gimbal_data.tick <= CAN_COMMUN_GIMBAL_TIMEOUT_MS;
+            taskEXIT_CRITICAL();
+            if (gimbal_enable)
+            {
+                sentry_command.sentry_cmd |= UART_SENTRY_ACTIVATE_MASK;
+            }
             judge_send_sentry(&sentry_command);
             consumed = frame_size;
         }

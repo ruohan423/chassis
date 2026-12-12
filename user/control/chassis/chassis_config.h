@@ -5,10 +5,10 @@
 
 /* 机械：四轮 45° 对称布局全向轮。坐标系与 x 向前、y 向左，w 逆时针为正。
  * 质量、转动惯量和摩擦系数 */
-#define CHASSIS_WHEEL_RADIUS_M          0.050f  /* 车轮有效滚动半径，单位 m */
-#define CHASSIS_RADIUS_X_M              0.200f  /* 轮接地点到车体中心的前后向距离，单位 m */
-#define CHASSIS_RADIUS_Y_M              0.166f  /* 轮接地点到车体中心的左右向距离，单位 m */
-#define CHASSIS_MASS_KG                 22.0f   /* 整车质量，单位 kg，须实车称量 */
+#define CHASSIS_WHEEL_RADIUS_M          0.12835f  /* 车轮有效滚动半径，单位 m */
+#define CHASSIS_RADIUS_X_M              0.2138f  /* 轮接地点到车体中心的前后向距离，单位 m */
+#define CHASSIS_RADIUS_Y_M              0.2138f  /* 轮接地点到车体中心的左右向距离，单位 m */
+#define CHASSIS_MASS_KG                 7.4f   /* 整车质量，单位 kg，须实车称量 */
 #define CHASSIS_INERTIA_KGM2            4.08f   /* 竖直轴转动惯量，单位 kg·m²，待标定 */
 #define CHASSIS_FRICTION_COEFFICIENT    0.6f    /* 轮地摩擦系数，决定防滑力矩上限，待实测 */
 #define CHASSIS_GRAVITY_MPS2            9.81f   /* 重力加速度，单位 m/s² */

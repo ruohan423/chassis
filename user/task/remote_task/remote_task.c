@@ -39,7 +39,7 @@ static uint32_t last_byte_tick;
 static bool has_valid_frame;
 static bool stop_latched;  /* 仅 s2=2 急停置位；链路超时进入的停止态不锁存，恢复后按拨杆直接回到对应模式。 */
 
-static bool process_received_data(const uint8_t *data, uint16_t data_length);
+static void process_received_data(const uint8_t *data, uint16_t data_length);
 static void on_remote(const Remote *rc);
 static void on_mouse_key(const Mouse *mouse, Key_t key, Key_t lastkey);
 static void on_stop(void);
@@ -78,10 +78,7 @@ void Remote_Task(void *argument)
             {
                 last_byte_tick = now_tick;
             }
-            if (process_received_data(received_data, received_length))
-            {
-                watchdog_control_feed(WATCH_REMOTE);
-            }
+            process_received_data(received_data, received_length);
         }
 
         if (has_valid_frame && watchdog_is_expired(WATCH_REMOTE))
@@ -90,13 +87,13 @@ void Remote_Task(void *argument)
             actChassis = CHASSIS_STOP;
             frame_length = 0U;
             has_valid_frame = false;
+            CanCom_NotifyRemote();
         }
     }
 }
 
-static bool process_received_data(const uint8_t *data, uint16_t data_length)
+static void process_received_data(const uint8_t *data, uint16_t data_length)
 {
-    bool valid_frame_received = false;
     for (uint16_t index = 0U; index < data_length; index++)
     {
         frame[frame_length++] = data[index];
@@ -106,8 +103,9 @@ static bool process_received_data(const uint8_t *data, uint16_t data_length)
         if (remote_frame_valid(frame))
         {
             has_valid_frame = true;
-            valid_frame_received = true;
             remote_rx(frame);
+            /* 数据及其新鲜度先发布，再唤醒优先级更高的 CAN 任务。 */
+            watchdog_control_feed(WATCH_REMOTE);
             CanCom_NotifyRemote();
             frame_length = 0U;
         }
@@ -117,7 +115,6 @@ static bool process_received_data(const uint8_t *data, uint16_t data_length)
             frame_length = RC_FRAME_LENGTH - 1U;
         }
     }
-    return valid_frame_received;
 }
 
 

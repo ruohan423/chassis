@@ -139,7 +139,7 @@ mode + command + feedback
 3. `resolve_target` 产生非有限速度目标（NaN/Inf）；
 4. `chassis_port_send()` 返回 `false`。
 
-动作：复位 `vx/vy/wz/follow` 及 4 路 `wheel_pid`，四轮 `output` 置 `0`，清零卡死/冷却计数，调用 `chassis_power_reset()`；保持 `spin_forward` 不变。
+动作：复位 `vx/vy/wz/follow` 及 4 路 `wheel_pid`，清零卡死/冷却计数，调用 `chassis_power_reset()`，并通过 `chassis_port_send(zero_output)` 下发四轮零指令；保持 `spin_forward` 不变。
 
 ### 运动学与三环控制
 

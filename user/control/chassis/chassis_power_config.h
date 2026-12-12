@@ -5,8 +5,8 @@
 
 /* 功率模型 P = k1·Στ² + Σ(τ·ω) + k2·Σω² + 空载功率，τ 为轮侧力矩 Nm，ω 为轮侧角速度 rad/s。
  * k1、k2 为 RMCS 辨识值，对应其电机与减速比；更换电机或减速比后必须重新辨识。 */
-#define CHASSIS_POWER_K1                  2.958580f     /* 力矩平方损耗系数，单位 W/Nm²，须为正；待本车辨识 */
-#define CHASSIS_POWER_K2                  3.082190e-3f  /* 角速度平方损耗系数，单位 W/(rad/s)²；待本车辨识 */
+#define CHASSIS_POWER_K1                  2.958580e+00f     /* 力矩平方损耗系数，单位 W/Nm²，须为正；待本车辨识 */
+#define CHASSIS_POWER_K2                  3.082190e-03f  /* 角速度平方损耗系数，单位 W/(rad/s)²；待本车辨识 */
 #define CHASSIS_POWER_NO_LOAD_W           2.7f          /* 整车空载功率，单位 W；模型中计入可用功率，待本车辨识 */
 
 /* 功率预算：虚拟缓冲能量按 (期望上限 - 实测/估算功率) 积分，并受裁判缓冲能量限制。
@@ -14,7 +14,7 @@
 #define CHASSIS_POWER_BUFFER_LIMIT_J      30.0f   /* 虚拟缓冲能量上限，单位 J，须大于 0 */
 #define CHASSIS_POWER_EXCESS_W            15.0f   /* 缓冲满时允许超出功率上限的功率，单位 W；裁判在线和离线都使用 */
 #define CHASSIS_POWER_BOOST_EXCESS_W      50.0f   /* boost 允许超出基础上限的功率，单位 W；沿用旧工程 +50 W，电容在线且无错误时生效 */
-#define CHASSIS_POWER_OFFLINE_LIMIT_W     85.0f   /* 裁判离线时的基础上限，单位 W；沿用原工程哨兵 100 W × 0.85，须按规则核对 */
+#define CHASSIS_POWER_OFFLINE_LIMIT_W     100.0f   /* 裁判离线时的基础上限，单位 W；沿用原工程哨兵 100 W × 0.85，须按规则核对 */
 #define CHASSIS_POWER_ESTIMATE_MARGIN     1.1f    /* 电容离线时电机反馈估算功率的保守裕量，无单位；待与电容实测对比后调整 */
 
 /* 超级电容放电阈值：电量在起始与全开阈值之间线性放开 boost 功率，裁判离线不影响 boost。 */

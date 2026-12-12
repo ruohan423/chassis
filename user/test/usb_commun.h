@@ -53,7 +53,7 @@ typedef struct
         float chassis_yaw;         /* 底盘航向，rad */
         float chassis_wz;          /* 底盘角速度，rad/s */
         bool pitch_status;         /* 0 升起，1 降低 */
-        bool energy_mechanis_done; /* 开符动作完成标志 */
+        bool energy_mechanis_done; /* 是否开启裁判系统 */
     } data;
     uint8_t eof; /* 0xA5 */
 } send_cmd_t;

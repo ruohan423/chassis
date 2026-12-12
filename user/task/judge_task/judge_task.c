@@ -90,13 +90,21 @@ static void process_transmit(uint32_t now_tick)
     static uint32_t start_tick;
     static uint8_t retry_count;
     static bool in_flight;
+    static bool abort_pending;
 
-    if (huart6.gState != HAL_UART_STATE_READY)
+    if (abort_pending || huart6.gState != HAL_UART_STATE_READY
+        || (huart6.hdmatx->Instance->CR & DMA_SxCR_EN) != 0U
+        || (huart6.Instance->CR3 & USART_CR3_DMAT) != 0U)
     {
         /* 发送完成中断丢失或 DMA 卡住时中止本帧；中止后同一帧按有界次数补发。 */
         if (now_tick - start_tick >= JUDGE_TX_TIMEOUT_MS)
         {
-            (void)HAL_UART_AbortTransmit(&huart6);
+            abort_pending = HAL_UART_AbortTransmit(&huart6) != HAL_OK
+                || (huart6.hdmatx->Instance->CR & DMA_SxCR_EN) != 0U;
+            if (abort_pending)
+            {
+                return;
+            }
             in_flight = false;
             if (frame_length != 0U && ++retry_count > JUDGE_TX_RETRY_MAX)
             {
@@ -139,7 +147,7 @@ static void process_transmit(uint32_t now_tick)
         }
     }
 
-    if (HAL_UART_Transmit_DMA(&huart6, frame, frame_length) == HAL_OK)
+    if (uart_tx_start(&huart6, frame, frame_length) == HAL_OK)
     {
         start_tick = now_tick;
         in_flight = true;

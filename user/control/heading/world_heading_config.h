@@ -12,6 +12,7 @@
 #define WORLD_HEADING_RADAR_OFFSET_RAD          0.0f   /* δ，单位 rad，俯视逆时针为正，默认 0 */
 
 /* 时效与历史插值门限：时间戳均使用 osKernelGetTickCount()，单位 ms。 */
+#define IMU_SAMPLE_TIMEOUT_MS                   100U   /* IMU 样本新鲜度上限，单位 ms，沿用姿态活动监督的 100 ms 容忍量；停更后不再用于控制或发送，待上板验证 */
 #define WORLD_HEADING_MAX_AGE_MS                150U   /* 允许融合的最大雷达观测年龄，单位 ms，须不大于历史窗口时长；按延迟容忍设定，不随 100 Hz 观测频率收紧，相当于允许连续 15 帧不更新 */
 #define WORLD_HEADING_MAX_GIMBAL_INTERP_AGE_MS  20U    /* 0x320 插值样本距雷达时刻最大年龄，单位 ms，与 0x320 超时一致 */
 #define WORLD_HEADING_HISTORY_MS                180U   /* 底盘 IMU 历史窗口时长，单位 ms，须覆盖最大雷达延迟与抖动 */

@@ -1,6 +1,10 @@
 #include "user_uart.h"
 
+#include "FreeRTOS.h"
+#include "task.h"
+
 static uint32_t dma_write_count(const uart_rx_t *rx);
+static void uart_dma_error(DMA_HandleTypeDef *hdma);
 
 bool uart_rx_start(uart_rx_t *rx)
 {
@@ -15,7 +19,51 @@ bool uart_rx_start(uart_rx_t *rx)
         return false;
     }
 
-    return HAL_UARTEx_ReceiveToIdle_DMA(rx->handle, rx->buffer, rx->size) == HAL_OK;
+    /* HAL 每次启动都会覆盖 DMA 错误回调；安装期间屏蔽本工程优先级 5 的 UART/DMA 中断。 */
+    taskENTER_CRITICAL();
+    const HAL_StatusTypeDef status = HAL_UARTEx_ReceiveToIdle_DMA(rx->handle, rx->buffer, rx->size);
+    if (status == HAL_OK)
+    {
+        rx->handle->hdmarx->XferErrorCallback = uart_dma_error;
+    }
+    taskEXIT_CRITICAL();
+    return status == HAL_OK;
+}
+
+HAL_StatusTypeDef uart_tx_start(UART_HandleTypeDef *huart, const uint8_t *buffer, uint16_t length)
+{
+    taskENTER_CRITICAL();
+    const HAL_StatusTypeDef status = HAL_UART_Transmit_DMA(huart, buffer, length);
+    if (status == HAL_OK)
+    {
+        huart->hdmatx->XferErrorCallback = uart_dma_error;
+    }
+    taskEXIT_CRITICAL();
+    return status;
+}
+
+static void uart_dma_error(DMA_HandleTypeDef *hdma)
+{
+    UART_HandleTypeDef *huart = hdma->Parent;
+    huart->ErrorCode |= HAL_UART_ERROR_DMA;
+
+    /* 当前 F4 HAL 的 UART_DMAError 会同时结束两方向；这里仅结束故障 Stream 对应的 UART 状态。 */
+    if (hdma == huart->hdmatx)
+    {
+        ATOMIC_CLEAR_BIT(huart->Instance->CR1, USART_CR1_TXEIE | USART_CR1_TCIE);
+        huart->TxXferCount = 0U;
+        huart->gState = HAL_UART_STATE_READY;
+        /* 保留 DMAT，发送任务仍须成功中止 DMA 才能复用缓冲；不通知 RX。 */
+        return;
+    }
+
+    ATOMIC_CLEAR_BIT(huart->Instance->CR1, USART_CR1_RXNEIE | USART_CR1_PEIE | USART_CR1_IDLEIE);
+    ATOMIC_CLEAR_BIT(huart->Instance->CR3, USART_CR3_EIE);
+    huart->RxXferCount = 0U;
+    huart->RxState = HAL_UART_STATE_READY;
+    huart->ReceptionType = HAL_UART_RECEPTION_STANDARD;
+    /* 保留 DMAR，由接收任务的 AbortReceive 停止本 Stream 后重新启动；TX 完全不变。 */
+    HAL_UART_ErrorCallback(huart);
 }
 
 uint16_t uart_rx_read(uart_rx_t *rx, uint8_t *buffer, bool *overrun)

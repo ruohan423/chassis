@@ -9,10 +9,10 @@
 #include <math.h>
 
 #include "chassis.h"
+#include "world_heading.h"
 #include "remote.h"
 #include "uart_commun.h"
 #include "watchdog_control.h"
-#include "world_heading.h"
 
 #define CHASSIS_TASK_PERIOD_MS     2U      /* 底盘控制周期，单位 ms；PID 按该周期累加，修改后须重新换算 ki、kd，并同时用于功率预算积分。 */
 #define CHASSIS_START_RETRY_MS     100U    /* 总线初始化或发送失败后的重试间隔，单位 ms。 */
@@ -31,7 +31,6 @@ void Chassis_Task(void *argument)
     static chassis_command_t command = {
         .nav_behavior = CHASSIS_BEHAVIOR_TRANSLATE,
     };
-    static uart_receive_cmd_t host_command;
     bool chassis_ready = chassis_init(period_s);
     uint32_t next_tick = osKernelGetTickCount();
 
@@ -48,13 +47,14 @@ void Chassis_Task(void *argument)
 
         const uint32_t tick = osKernelGetTickCount();
         /* 外部输入非有限值帧不采用，也不喂 WATCH_NAV。 */
-        if (uart_read_command(&host_command) && isfinite(host_command.data.vx) && isfinite(host_command.data.vy)
-            && isfinite(host_command.data.wz))
+        uart_receive_cmd_t host_command;
+        if (uart_read_command(&host_command) && isfinite(host_command.vx) && isfinite(host_command.vy)
+            && isfinite(host_command.wz))
         {
-            command.nav_vx = host_command.data.vx;
-            command.nav_vy = host_command.data.vy;
-            command.nav_wz = host_command.data.wz;
-            command.nav_behavior = host_command.data.chassis_spin ? CHASSIS_BEHAVIOR_SPIN_FAST : CHASSIS_BEHAVIOR_TRANSLATE;
+            command.nav_vx = host_command.vx;
+            command.nav_vy = host_command.vy;
+            command.nav_wz = host_command.wz;
+            command.nav_behavior = host_command.chassis_spin ? CHASSIS_BEHAVIOR_SPIN_FAST : CHASSIS_BEHAVIOR_TRANSLATE;
             command.nav_online = true;
             watchdog_control_feed(WATCH_NAV);
         }

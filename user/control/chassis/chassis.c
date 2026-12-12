@@ -83,9 +83,9 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
     /* 逻辑轮序：左前、左后、右后、右前。 */
     static const float wheel_sign_x[CHASSIS_MOTOR_COUNT] = {-1.0f, -1.0f, 1.0f, 1.0f};
     static const float wheel_sign_y[CHASSIS_MOTOR_COUNT] = {1.0f, -1.0f, -1.0f, 1.0f};
+    static const float zero_output[CHASSIS_MOTOR_COUNT] = {0};
     /* 仅 Chassis_Task 单任务调用，大工作区用静态存储降栈占用。 */
     static chassis_feedback_t feedback;
-    static float wheel_speed[CHASSIS_MOTOR_COUNT];
     static float wheel_torque[CHASSIS_MOTOR_COUNT];
     static float power_coeffs[6];
     static qcp_workspace_t qcp_workspace;
@@ -93,19 +93,16 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
 
     const chassis_mode_t mode = actChassis;
     const bool power_unlimited = mode == CHASSIS_FREE_UNLIMITED || mode == CHASSIS_FOLLOW_UNLIMITED|| mode == CHASSIS_SPIN_UNLIMITED;
-    int16_t wheel_torque_current[CHASSIS_MOTOR_COUNT];
     bool motors_online = true;
 
+    chassis_port_feedback(tick, mode == CHASSIS_AUTO && command->nav_online, &feedback);
     for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
     {
-        wheel_speed[i] = chassis_motors[i].speed_rad_s;
-        wheel_torque_current[i] = chassis_motors[i].torque_current;
-        if (!chassis_motor_online(&chassis_motors[i]))
+        if (!feedback.motors[i].online)
         {
             motors_online = false;
         }
     }
-    chassis_port_feedback(tick, mode == CHASSIS_AUTO && command->nav_online, &feedback);
 
     if (++cap_send_cycle >= cap_send_period)
     {
@@ -121,21 +118,23 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
     if (mode == CHASSIS_STOP || !motors_online)
     {
         reset_control();
-        return chassis_port_send();
+        return chassis_port_send(zero_output);
     }
 
     resolve_target(mode, command, &feedback, &target);
     if (!isfinite(target.vx) || !isfinite(target.vy) || !isfinite(target.wz))
     {
         reset_control();
-        return chassis_port_send();
+        return chassis_port_send(zero_output);
     }
-    const float power_limit_w = chassis_power_limit(power_unlimited, !power_unlimited, &feedback,
-                                                    wheel_speed, wheel_torque_current);
+    const float power_limit_w = chassis_power_limit(power_unlimited, !power_unlimited, &feedback);
 
-    const float measured_vx = (-wheel_speed[0] - wheel_speed[1] + wheel_speed[2] + wheel_speed[3]) * VELOCITY_SCALE;
-    const float measured_vy = (wheel_speed[0] - wheel_speed[1] - wheel_speed[2] + wheel_speed[3]) * VELOCITY_SCALE;
-    const float measured_wz = (wheel_speed[0] + wheel_speed[1] + wheel_speed[2] + wheel_speed[3])
+    const float measured_vx = (-feedback.motors[0].speed_rad_s - feedback.motors[1].speed_rad_s
+        + feedback.motors[2].speed_rad_s + feedback.motors[3].speed_rad_s) * VELOCITY_SCALE;
+    const float measured_vy = (feedback.motors[0].speed_rad_s - feedback.motors[1].speed_rad_s
+        - feedback.motors[2].speed_rad_s + feedback.motors[3].speed_rad_s) * VELOCITY_SCALE;
+    const float measured_wz = (feedback.motors[0].speed_rad_s + feedback.motors[1].speed_rad_s
+        + feedback.motors[2].speed_rad_s + feedback.motors[3].speed_rad_s)
         / SPIN_LEVER * VELOCITY_SCALE;
 
     const float torque_x = VELOCITY_SCALE * CHASSIS_MASS_KG * pid_calculator_update(&vx_pid, target.vx - measured_vx);
@@ -153,13 +152,14 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
     float mechanical_power_w = 0.0f;
     for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
     {
+        const float speed_rad_s = feedback.motors[i].speed_rad_s;
         const float speed_reference = wheel_sign_x[i] * measured_vx + wheel_sign_y[i] * measured_vy
             + SPIN_LEVER * measured_wz;
         wheel_torque[i] = pid_calculator_update(&wheel_pid[i],
-            speed_reference * (-1.0f / (SQRT2 * CHASSIS_WHEEL_RADIUS_M)) - wheel_speed[i]);
+            speed_reference * (-1.0f / (SQRT2 * CHASSIS_WHEEL_RADIUS_M)) - speed_rad_s);
         torque_square_sum += wheel_torque[i] * wheel_torque[i];
-        speed_square_sum += wheel_speed[i] * wheel_speed[i];
-        mechanical_power_w += wheel_torque[i] * wheel_speed[i];
+        speed_square_sum += speed_rad_s * speed_rad_s;
+        mechanical_power_w += wheel_torque[i] * speed_rad_s;
     }
 
     /* 摩擦菱形与功率二次约束下的力矩优化。 */
@@ -168,13 +168,14 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
     power_coeffs[0] = 4.0f * CHASSIS_POWER_K1;
     power_coeffs[1] = 0.0f;
     power_coeffs[2] = 4.0f * CHASSIS_POWER_K1;
-    power_coeffs[3] = lf_ratio * (wheel_speed[0] - wheel_speed[2]
+    power_coeffs[3] = lf_ratio * (feedback.motors[0].speed_rad_s - feedback.motors[2].speed_rad_s
                                   + 2.0f * CHASSIS_POWER_K1 * (wheel_torque[0] - wheel_torque[2]))
-        + lb_ratio * (wheel_speed[1] - wheel_speed[3]
+        + lb_ratio * (feedback.motors[1].speed_rad_s - feedback.motors[3].speed_rad_s
                       + 2.0f * CHASSIS_POWER_K1 * (wheel_torque[1] - wheel_torque[3]));
     power_coeffs[4] = spin_sign
         * (2.0f * CHASSIS_POWER_K1 * (wheel_torque[0] + wheel_torque[1] + wheel_torque[2] + wheel_torque[3])
-           + wheel_speed[0] + wheel_speed[1] + wheel_speed[2] + wheel_speed[3]);
+           + feedback.motors[0].speed_rad_s + feedback.motors[1].speed_rad_s
+           + feedback.motors[2].speed_rad_s + feedback.motors[3].speed_rad_s);
     power_coeffs[5] = CHASSIS_POWER_K1 * torque_square_sum + mechanical_power_w
         + CHASSIS_POWER_K2 * speed_square_sum - CHASSIS_POWER_NO_LOAD_W - power_limit_w;
     const qcp_point_t solved = qcp_solve((qcp_point_t){1.0f, 1.0f}, translation_torque, fabsf(spin_torque),
@@ -191,19 +192,10 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
 
     if (power_unlimited)
     {
-        uint8_t wheel_temperature_c[CHASSIS_MOTOR_COUNT];
-        for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
-        {
-            wheel_temperature_c[i] = chassis_motors[i].temperature_c;
-        }
-        chassis_power_protect(wheel_output, wheel_temperature_c);
-    }
-    for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
-    {
-        chassis_motors[i].output = wheel_output[i];
+        chassis_power_protect(wheel_output, &feedback);
     }
 
-    if (!chassis_port_send())
+    if (!chassis_port_send(wheel_output))
     {
         reset_control();
         return false;
@@ -220,7 +212,6 @@ static void reset_control(void)
     for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
     {
         pid_calculator_reset(&wheel_pid[i]);
-        chassis_motors[i].output = 0.0f;
     }
     spin_stuck_cycles = 0U;
     spin_cooldown_cycles = 0U;

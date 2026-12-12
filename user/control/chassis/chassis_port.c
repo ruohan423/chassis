@@ -4,9 +4,12 @@
 #include "chassis_port.h"
 
 #include "cmsis_os2.h"
+#include "FreeRTOS.h"
+#include "task.h"
 
 #include "can.h"
 #include "can_commun.h"
+#include "world_heading.h"
 #include "judge.h"
 #include "motor.h"
 #include "pid.h"
@@ -14,20 +17,14 @@
 #include "user_can.h"
 
 #include <math.h>
-
-#if CHASSIS_CAN_BUS == 1U
-#define CHASSIS_CAN_HANDLE (&hcan1)
-#elif CHASSIS_CAN_BUS == 2U
-#define CHASSIS_CAN_HANDLE (&hcan2)
-#else
-#error 底盘电机总线只支持 CAN1 或 CAN2
-#endif
+#include <string.h>
 
 #define TWO_PI 6.28318530718f
 
-#define SUPERCAP_PROBE_MS    500U   /* 电容离线时的探测窗口，单位 ms；窗口内按转发周期发送，之后停发，避免无节点时 CAN1 反复错误。 */
+#define SUPERCAP_PROBE_MS    500U   /* 电容离线时的探测窗口，单位 ms；窗口内按转发周期发送，之后停发，避免无节点时 CAN2 反复错误。 */
 #define SUPERCAP_REENABLE_MS 2000U  /* 电容持续离线超过该时间视为掉电重启，单位 ms；重新上线时重发使能与重启帧。 */
 
+_Static_assert(configTICK_RATE_HZ == 1000U, "底盘超时毫秒参数要求内核时钟为 1000 Hz");
 _Static_assert(CHASSIS_MOTOR_COUNT == 4U, "底盘控制器按四轮实现");
 _Static_assert(CHASSIS_LF_MOTOR_ID >= CHASSIS_MOTOR_FIRST_ID && CHASSIS_LF_MOTOR_ID < CHASSIS_MOTOR_FIRST_ID + 4U, "左前轮电机编号不在控制组内");
 _Static_assert(CHASSIS_LB_MOTOR_ID >= CHASSIS_MOTOR_FIRST_ID && CHASSIS_LB_MOTOR_ID < CHASSIS_MOTOR_FIRST_ID + 4U, "左后轮电机编号不在控制组内");
@@ -37,61 +34,52 @@ _Static_assert(CHASSIS_RF_MOTOR_ID != CHASSIS_LF_MOTOR_ID && CHASSIS_RF_MOTOR_ID
     && CHASSIS_RF_MOTOR_ID != CHASSIS_RB_MOTOR_ID && CHASSIS_LF_MOTOR_ID != CHASSIS_LB_MOTOR_ID
     && CHASSIS_LF_MOTOR_ID != CHASSIS_RB_MOTOR_ID && CHASSIS_LB_MOTOR_ID != CHASSIS_RB_MOTOR_ID, "底盘电机编号重复");
 
+typedef struct
+{
+    RM3508_TypeDef raw;
+    uint32_t feedback_tick;
+    bool has_feedback;
+} motor_state_t;
+
 static const uint8_t motor_ids[CHASSIS_MOTOR_COUNT] = {
     CHASSIS_LF_MOTOR_ID, CHASSIS_LB_MOTOR_ID, CHASSIS_RB_MOTOR_ID, CHASSIS_RF_MOTOR_ID,
 };
 static const float motor_directions[CHASSIS_MOTOR_COUNT] = {
     CHASSIS_LF_MOTOR_DIRECTION, CHASSIS_LB_MOTOR_DIRECTION, CHASSIS_RB_MOTOR_DIRECTION, CHASSIS_RF_MOTOR_DIRECTION,
 };
-static RM3508_TypeDef motor_raw[CHASSIS_MOTOR_COUNT];
-chassis_motor_t chassis_motors[CHASSIS_MOTOR_COUNT];
+static motor_state_t motor_state[CHASSIS_MOTOR_COUNT];
 static bool supercap_enable_sent;
 static bool supercap_offline_timed;
 static uint32_t supercap_offline_tick;
-static float imu_yaw_rad;
-static float world_yaw_rad;
-static float imu_yaw_rate;
-static bool chassis_imu_valid;
-static bool chassis_heading_aligned;
 
 static void on_can_frame(CAN_HandleTypeDef *can_handle, const user_can_frame_t *frame);
 
 bool chassis_port_init(void)
 {
-    user_can_callback(CHASSIS_CAN_HANDLE, on_can_frame);
-    return user_can_start(CHASSIS_CAN_HANDLE);
+    user_can_callback(&hcan1, on_can_frame);
+    return user_can_start(&hcan1);
 }
 
-void chassis_port_imu(float imu_yaw, float world_yaw, float yaw_rate,
-                      bool imu_valid, bool heading_aligned)
-{
-    const int32_t lock_state = osKernelLock();
-    if (lock_state < 0)
-    {
-        return;
-    }
-
-    imu_yaw_rad = imu_yaw;
-    world_yaw_rad = world_yaw;
-    imu_yaw_rate = yaw_rate;
-    chassis_imu_valid = imu_valid;
-    chassis_heading_aligned = imu_valid && heading_aligned;
-    if (lock_state == 0)
-    {
-        (void)osKernelRestoreLock(lock_state);
-    }
-}
-
-bool chassis_port_send(void)
+bool chassis_port_send(const float output[CHASSIS_MOTOR_COUNT])
 {
     int16_t commands[CHASSIS_MOTOR_COUNT] = {0};
     uint8_t frame[USER_CAN_DATA_LENGTH];
+    bool online[CHASSIS_MOTOR_COUNT];
+
+    taskENTER_CRITICAL();
+    const uint32_t now_tick = osKernelGetTickCount();
+    for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
+    {
+        online[i] = motor_state[i].has_feedback
+            && now_tick - motor_state[i].feedback_tick <= CHASSIS_MOTOR_FEEDBACK_TIMEOUT_MS;
+    }
+    taskEXIT_CRITICAL();
 
     for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
     {
-        const float output = chassis_motor_online(&chassis_motors[i]) ? chassis_motors[i].output : 0.0f;
+        const float value = (online[i] && isfinite(output[i])) ? output[i] : 0.0f;
         commands[motor_ids[i] - CHASSIS_MOTOR_FIRST_ID] = (int16_t)float_rounding(
-            float_constrain(output * motor_directions[i], -CHASSIS_MOTOR_OUTPUT_LIMIT, CHASSIS_MOTOR_OUTPUT_LIMIT));
+            float_constrain(value * motor_directions[i], -CHASSIS_MOTOR_OUTPUT_LIMIT, CHASSIS_MOTOR_OUTPUT_LIMIT));
     }
 
     for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
@@ -101,7 +89,7 @@ bool chassis_port_send(void)
         frame[i * 2U + 1U] = (uint8_t)command;
     }
 
-    return user_can_send(CHASSIS_CAN_HANDLE, CHASSIS_MOTOR_COMMAND_ID, frame, sizeof(frame)) == HAL_OK;
+    return user_can_send(&hcan1, CHASSIS_MOTOR_COMMAND_ID, frame, sizeof(frame)) == HAL_OK;
 }
 
 void chassis_port_supercap(uint16_t power_limit_w, uint16_t buffer_energy_j,
@@ -126,7 +114,7 @@ void chassis_port_supercap(uint16_t power_limit_w, uint16_t buffer_energy_j,
         if (now_tick - supercap_offline_tick < SUPERCAP_PROBE_MS)
         {
             supercap_build_cmd(frame, power_limit_w, buffer_energy_j, false);
-            (void)user_can_send(&hcan1, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH);
+            (void)user_can_send(&hcan2, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH);
         }
         return;
     }
@@ -138,33 +126,31 @@ void chassis_port_supercap(uint16_t power_limit_w, uint16_t buffer_energy_j,
         if (!enable_dcdc)
         {
             supercap_build_cmd(frame, power_limit_w, buffer_energy_j, false);
-            (void)user_can_send(&hcan1, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH);
+            (void)user_can_send(&hcan2, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH);
             return;
         }
         supercap_build_enable(frame);
-        supercap_enable_sent = user_can_send(&hcan1, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH) == HAL_OK;
+        supercap_enable_sent = user_can_send(&hcan2, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH) == HAL_OK;
         return;
     }
 
     supercap_build_cmd(frame, power_limit_w, buffer_energy_j, enable_dcdc);
-    (void)user_can_send(&hcan1, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH);
-}
-
-bool chassis_motor_online(const chassis_motor_t *motor)
-{
-    /* 先锁存中断写的时间戳再读当前时刻，避免差值回绕误判离线。 */
-    const uint32_t feedback_tick = motor->feedback_tick;
-    return motor->has_feedback && HAL_GetTick() - feedback_tick <= CHASSIS_MOTOR_FEEDBACK_TIMEOUT_MS;
+    (void)user_can_send(&hcan2, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH);
 }
 
 void chassis_port_feedback(uint32_t tick, bool use_world_heading, chassis_feedback_t *feedback)
 {
-    static gimbal_data_t gimbal;
-    const bool gimbal_online = can_read_gimbal(&gimbal) && gimbal.angle_valid;
+    gimbal_data_t gimbal;
+    taskENTER_CRITICAL();
+    const uint32_t gimbal_tick = osKernelGetTickCount();
+    gimbal = gimbal_data;
+    taskEXIT_CRITICAL();
+    const bool gimbal_online = gimbal.online && gimbal.angle_valid
+        && gimbal_tick - gimbal.tick <= CAN_COMMUN_GIMBAL_TIMEOUT_MS;
     supercap_data_t supercap;
     supercap_get_data(&supercap);
 
-    *feedback = (chassis_feedback_t){0};
+    memset(feedback, 0, sizeof(*feedback));
 
     const int32_t lock_state = osKernelLock();
     if (lock_state < 0)
@@ -180,10 +166,11 @@ void chassis_port_feedback(uint32_t tick, bool use_world_heading, chassis_feedba
     feedback->supercap_enabled = supercap.online && !supercap.error;
     feedback->chassis_power_w = supercap.chassis_power_w;
     feedback->cap_energy = supercap.cap_energy;
-    feedback->imu_valid = chassis_imu_valid;
-    feedback->heading_aligned = use_world_heading && chassis_imu_valid && chassis_heading_aligned;
-    feedback->chassis_yaw = feedback->heading_aligned ? world_yaw_rad : imu_yaw_rad;
-    feedback->yaw_rate = imu_yaw_rate;
+    feedback->imu_valid = imu_is_fresh(tick);
+    feedback->heading_aligned = use_world_heading && feedback->imu_valid && world_heading_data.aligned;
+    feedback->chassis_yaw = feedback->imu_valid
+        ? (feedback->heading_aligned ? world_heading_data.world_yaw_rad : imu_data.yaw_rad) : 0.0f;
+    feedback->yaw_rate = feedback->imu_valid ? imu_data.yaw_rate : 0.0f;
     feedback->gimbal_online = gimbal_online;
     if (gimbal_online)
     {
@@ -198,6 +185,22 @@ void chassis_port_feedback(uint32_t tick, bool use_world_heading, chassis_feedba
     {
         (void)osKernelRestoreLock(lock_state);
     }
+
+    const float rpm_to_rad_s = 3.14159265f / (30.0f * CHASSIS_MOTOR_REDUCTION_RATIO);
+    taskENTER_CRITICAL();
+    const uint32_t motor_tick = osKernelGetTickCount();
+    for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
+    {
+        const int32_t torque = (motor_directions[i] < 0.0f)
+            ? -(int32_t)motor_state[i].raw.TorqueCurrent
+            : (int32_t)motor_state[i].raw.TorqueCurrent;
+        feedback->motors[i].speed_rad_s = (float)motor_state[i].raw.Speed * motor_directions[i] * rpm_to_rad_s;
+        feedback->motors[i].torque_current = (int16_t)(torque > 32767 ? 32767 : torque);
+        feedback->motors[i].temperature_c = motor_state[i].raw.temp;
+        feedback->motors[i].online = motor_state[i].has_feedback
+            && motor_tick - motor_state[i].feedback_tick <= CHASSIS_MOTOR_FEEDBACK_TIMEOUT_MS;
+    }
+    taskEXIT_CRITICAL();
 }
 
 static void on_can_frame(CAN_HandleTypeDef *can_handle, const user_can_frame_t *frame)
@@ -215,13 +218,13 @@ static void on_can_frame(CAN_HandleTypeDef *can_handle, const user_can_frame_t *
             continue;
         }
 
-        RM3508_Receive(&motor_raw[i], frame->data);
-        chassis_motors[i].speed_rad_s = (float)motor_raw[i].Speed * motor_directions[i]
-            / CHASSIS_MOTOR_REDUCTION_RATIO * (3.14159265f / 30.0f);
-        chassis_motors[i].torque_current = (int16_t)((float)motor_raw[i].TorqueCurrent * motor_directions[i]);
-        chassis_motors[i].temperature_c = motor_raw[i].temp;
-        chassis_motors[i].feedback_tick = HAL_GetTick();
-        chassis_motors[i].has_feedback = true;
+        /* CAN1_RX0 优先级为 5，等于 configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY。 */
+        const uint32_t tick = osKernelGetTickCount();
+        const UBaseType_t saved_mask = taskENTER_CRITICAL_FROM_ISR();
+        RM3508_Receive(&motor_state[i].raw, frame->data);
+        motor_state[i].feedback_tick = tick;
+        motor_state[i].has_feedback = true;
+        taskEXIT_CRITICAL_FROM_ISR(saved_mask);
         return;
     }
 }

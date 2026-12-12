@@ -216,6 +216,7 @@ typedef struct __attribute__((packed))
 /*send*/
 
 //哨兵自主决策指令：0x0120
+/* 0x0120 哨兵指令载荷；bit24 为确认使能量机关进入激活状态。 */
 typedef struct __attribute__((packed))
 {
     uint32_t sentry_cmd;

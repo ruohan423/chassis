@@ -223,8 +223,14 @@ static bool usb_transmit(uint8_t *buffer, uint16_t length)
 
 static bool usb_send_chassis(uint32_t now_tick)
 {
-    static gimbal_data_t gimbal_feedback;
-    const bool gimbal_online = can_read_gimbal(&gimbal_feedback);
+    taskENTER_CRITICAL();
+    const uint32_t gimbal_tick = osKernelGetTickCount();
+    const uint32_t feedback_tick = gimbal_data.tick;
+    bool gimbal_online = gimbal_data.online;
+    const bool pitch_status = gimbal_data.pitch_status;
+    const bool energy_done = gimbal_data.energy_mechanis_done;
+    taskEXIT_CRITICAL();
+    gimbal_online = gimbal_online && gimbal_tick - feedback_tick <= CAN_COMMUN_GIMBAL_TIMEOUT_MS;
 
     memset(&chassis_packet, 0, sizeof(chassis_packet));
     chassis_packet.frame_timestamp = now_tick;
@@ -239,8 +245,8 @@ static bool usb_send_chassis(uint32_t now_tick)
     {
         (void)osKernelRestoreLock(previous_lock);
     }
-    chassis_packet.data.pitch_status = gimbal_online && gimbal_feedback.pitch_status;
-    chassis_packet.data.energy_mechanis_done = gimbal_online && gimbal_feedback.energy_mechanis_done;
+    chassis_packet.data.pitch_status = gimbal_online && pitch_status;
+    chassis_packet.data.energy_mechanis_done = gimbal_online && energy_done;
     chassis_packet.frame_header = 0x1001U;
     chassis_packet.eof = 0xA5U;
     return usb_transmit((uint8_t *)&chassis_packet, sizeof(chassis_packet));

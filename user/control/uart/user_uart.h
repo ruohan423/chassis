@@ -25,6 +25,8 @@ extern osSemaphoreId_t JudgeSemHandle;
 extern osSemaphoreId_t UartComSemHandle;
 
 bool uart_rx_start(uart_rx_t *rx);
+/* 仅任务调用；调用方持有 DMA 可访问缓冲，发送完成或成功中止前保持内容不变。 */
+HAL_StatusTypeDef uart_tx_start(UART_HandleTypeDef *huart, const uint8_t *buffer, uint16_t length);
 /* 输出 buffer 至少为 rx->size 字节；溢出时 *overrun 置真，上层须复位解析。 */
 uint16_t uart_rx_read(uart_rx_t *rx, uint8_t *buffer, bool *overrun);
 

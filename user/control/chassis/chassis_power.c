@@ -25,9 +25,7 @@ void chassis_power_reset(void)
     expected_power_w = 0.0f;
 }
 
-float chassis_power_limit(bool power_unlimited, bool boost, const chassis_feedback_t *feedback,
-                          const float wheel_speed[CHASSIS_MOTOR_COUNT],
-                          const int16_t torque_current[CHASSIS_MOTOR_COUNT])
+float chassis_power_limit(bool power_unlimited, bool boost, const chassis_feedback_t *feedback)
 {
     float power_limit_w = feedback->referee_online ? feedback->power_limit_w : CHASSIS_POWER_OFFLINE_LIMIT_W;
 
@@ -53,10 +51,11 @@ float chassis_power_limit(bool power_unlimited, bool boost, const chassis_feedba
         float motor_power_w = CHASSIS_POWER_NO_LOAD_W;
         for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
         {
-            const float torque_nm = (float)torque_current[i] / CHASSIS_MOTOR_RAW_PER_NM;
+            const float torque_nm = (float)feedback->motors[i].torque_current / CHASSIS_MOTOR_RAW_PER_NM;
+            const float speed_rad_s = feedback->motors[i].speed_rad_s;
             motor_power_w += CHASSIS_POWER_K1 * torque_nm * torque_nm
-                + torque_nm * wheel_speed[i]
-                + CHASSIS_POWER_K2 * wheel_speed[i] * wheel_speed[i];
+                + torque_nm * speed_rad_s
+                + CHASSIS_POWER_K2 * speed_rad_s * speed_rad_s;
         }
         measured_power_w = fmaxf(motor_power_w, 0.0f) * CHASSIS_POWER_ESTIMATE_MARGIN;
     }
@@ -71,17 +70,16 @@ float chassis_power_limit(bool power_unlimited, bool boost, const chassis_feedba
         : (power_limit_w + CHASSIS_POWER_EXCESS_W) * virtual_buffer_j / CHASSIS_POWER_BUFFER_LIMIT_J;
 }
 
-void chassis_power_protect(float wheel_output[CHASSIS_MOTOR_COUNT],
-                           const uint8_t temperature_c[CHASSIS_MOTOR_COUNT])
+void chassis_power_protect(float wheel_output[CHASSIS_MOTOR_COUNT], const chassis_feedback_t *feedback)
 {
     float peak_output = 0.0f;
     uint8_t peak_temperature_c = 0U;
     for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
     {
         peak_output = fmaxf(peak_output, fabsf(wheel_output[i]));
-        if (temperature_c[i] > peak_temperature_c)
+        if (feedback->motors[i].temperature_c > peak_temperature_c)
         {
-            peak_temperature_c = temperature_c[i];
+            peak_temperature_c = feedback->motors[i].temperature_c;
         }
     }
 

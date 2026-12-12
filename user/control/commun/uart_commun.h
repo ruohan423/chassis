@@ -31,18 +31,10 @@
 
 typedef struct
 {
-    uint32_t frame_timestamp;
-    struct
-    {
-        float vx;               /* 导航世界系 x 速度，m/s */
-        float vy;               /* 导航世界系 y 速度，m/s */
-        float wz;               /* 底盘自转角速度，rad/s */
-        bool chassis_spin;      /* 0 直控 wz，1 快速小陀螺 */
-        uint8_t pitch_cmd;      /* 小云台：0 升起，1 保持高位，2 降低，3 保持低位 */
-        uint8_t gimbal_model;   /* 0 跟随底盘，1 固定目标角，2 目标角巡逻 */
-        float gimbal_tar_angle; /* 云台目标角，rad */
-        float gimbal_pat_angle; /* 云台巡逻范围，rad */
-    } data;
+    float vx;          /* 底盘系 x 速度，m/s */
+    float vy;          /* 底盘系 y 速度，m/s */
+    float wz;          /* 底盘自转角速度，rad/s */
+    bool chassis_spin; /* 0 直控 wz，1 快速小陀螺 */
 } uart_receive_cmd_t;
 
 typedef struct
@@ -63,7 +55,7 @@ typedef struct
 extern uart_rx_t host_uart_rx;
 
 uint16_t uart_crc16(const uint8_t *data, uint16_t length);
-void uart_update_imu(float yaw_rad, float yaw_rate);
+/* 仅接收任务调用；丢弃残帧，不清除已校验待消费命令或发送状态。 */
 void uart_commun_reset(void);
 bool uart_receive_process(uint32_t now_tick, uint32_t frame_timeout_ticks, bool *radar_received);
 bool uart_read_command(uart_receive_cmd_t *command);

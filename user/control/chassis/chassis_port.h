@@ -8,26 +8,15 @@
 
 typedef struct
 {
-    volatile float speed_rad_s;      /* 轮侧角速度，rad/s */
-    volatile int16_t torque_current; /* 归一化转矩电流原始值 */
-    float output;                    /* 归一化电流指令 */
-    volatile uint32_t feedback_tick; /* 反馈时间戳，ms */
-    volatile uint8_t temperature_c;  /* 电机温度，℃ */
-    volatile bool has_feedback;
+    float speed_rad_s;      /* 轮侧角速度，rad/s */
+    int16_t torque_current; /* 归一化转矩电流原始值 */
+    uint8_t temperature_c;  /* 电机温度，℃ */
+    bool online;            /* 电机反馈未超时 */
 } chassis_motor_t;
-
-extern chassis_motor_t chassis_motors[CHASSIS_MOTOR_COUNT];
-
-bool chassis_port_init(void);
-void chassis_port_imu(float imu_yaw_rad, float world_yaw_rad, float yaw_rate,
-                      bool imu_valid, bool heading_aligned);
-bool chassis_port_send(void);
-void chassis_port_supercap(uint16_t power_limit_w, uint16_t buffer_energy_j,
-                           bool supercap_online, bool enable_dcdc);
-bool chassis_motor_online(const chassis_motor_t *motor);
 
 typedef struct
 {
+    chassis_motor_t motors[CHASSIS_MOTOR_COUNT]; /* 四轮反馈快照，顺序：左前、左后、右后、右前 */
     float power_limit_w;     /* 裁判功率上限，W */
     float buffer_energy_j;   /* 裁判缓冲能量，J */
     float chassis_power_w;   /* 电容实测功率，W */
@@ -44,6 +33,10 @@ typedef struct
     bool gimbal_online;
 } chassis_feedback_t;
 
+bool chassis_port_init(void);
+bool chassis_port_send(const float output[CHASSIS_MOTOR_COUNT]);
+void chassis_port_supercap(uint16_t power_limit_w, uint16_t buffer_energy_j,
+                           bool supercap_online, bool enable_dcdc);
 void chassis_port_feedback(uint32_t tick, bool use_world_heading, chassis_feedback_t *feedback);
 
 #endif
