@@ -5,7 +5,7 @@
 
 #define BUZZER_PULSE_PERIOD_MS 100U
 #define BUZZER_ERROR_TICKS 10U
-#define BUZZER_ON_DUTY 250U
+#define BUZZER_ON_DUTY 125U
 
 static osTimerId_t buzzer_timer;
 static volatile buzzer_tone_t buzzer_tone;

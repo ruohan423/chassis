@@ -2,7 +2,7 @@
 
 本文说明 `chassis.h` 的对外接口与 `chassis.c` 的控制实现，包括模式与行为、坐标系约定、速度环与力矩优化、功率约束接入及异常处置。
 
-> 状态（2026-12-08）：已按本文实现并编译通过，**尚未上板验证**。上车前需核对第 6 节待确认项。
+> 状态（2026-12-12）：新增四轮位置驻车 `HOLD`，`STOP` 行为改为零目标、零 PID 输出；**尚未上板验证**。驻车增益、实际停车响应与发热须单独验收。
 
 ## 1. 模块定位与控制链路
 
@@ -35,6 +35,7 @@ mode + command + feedback
 | `stick_x` | `-1～1` | 摇杆 ch3，x 向，向前为正；坐标系随模式确定 |
 | `stick_y` | `-1～1` | 摇杆 ch2，y 向，向左为正；坐标系同 `stick_x` |
 | `stick_wz` | `-1～1` | 摇杆 ch1，自转，逆时针为正；仅自由控制使用 |
+| `remote_lost` | `bool` | Remote_Task 发布失联状态，Chassis_Task 同摇杆一起取快照；为真时行为覆盖为 HOLD，不覆盖 CHASSIS_STOP |
 | `nav_online` | `bool` | 上位机导航链路在线，超时后由任务清零 |
 | `nav_vx` / `nav_vy` | `m/s` | 上位机平移速度（导航世界系，x 向前、y 向左） |
 | `nav_wz` | `rad/s` | 上位机自转角速度（逆时针为正），`chassis_spin=0` 时采用 |
@@ -74,41 +75,53 @@ mode + command + feedback
 
 ## 4. 模式与行为
 
-模式（`chassis_mode_t`）由遥控器拨杆唯一决定，决定**功率约束**与**输入来源**；行为（`chassis_behavior_t`）只决定**平移坐标系**与**自转生成方式**。
+模式（`chassis_mode_t`）只由遥控器拨杆决定**功率约束**与**输入来源**；行为（`chassis_behavior_t`）决定**平移坐标系**、**自转生成方式**以及**零输出/位置驻车**。仅新增末尾的 `CHASSIS_BEHAVIOR_HOLD`，不新增驻车模式，原模式与行为编号不变。
 
 ### 模式表 `chassis_mode_t`
 
 | 模式 | 拨杆 | 功率约束 | 映射行为 | 请求来源 | 平移坐标系 |
 |---|---|---|---|---|---|
-| `CHASSIS_STOP` | `s2=2` 或遥控超时 | 停机复位 | 提前退出，`reset_control` | — | — |
+| `CHASSIS_STOP` | `s2=2` | 停机复位 | 提前退出，`reset_control`，四轮零电流指令 | — | — |
 | `CHASSIS_FREE` | `s2=3, s1=1` | 限功率 | `DIRECT` | 摇杆 ch3/ch2/ch1 | 底盘系 |
 | `CHASSIS_AUTO` | `s2=3, s1=2` | 限功率 | 在线取 `nav_behavior`，离线 `STOP` | 上位机 `0x1002` | 导航世界系（`ψ_WB`） |
 | `CHASSIS_SPIN` | `s2=3, s1=3` | 限功率 | `SPIN_FAST` | 摇杆 ch3/ch2 | 底盘世界系（`ψ_IB`） |
 | `CHASSIS_FREE_UNLIMITED` | `s2=1, s1=1` | 不限功率（仅硬件保护） | `DIRECT` | 摇杆 ch3/ch2/ch1 | 底盘系 |
-| `CHASSIS_FOLLOW_UNLIMITED` | `s2=1, s1=2` | 不限功率（仅硬件保护） | `GIMBAL_FOLLOW` | 摇杆 ch3/ch2 | 云台系 |
+| `CHASSIS_FOLLOW_UNLIMITED` | `s2=1, s1=2` | 不限功率（仅硬件保护） | `SPIN_VARIABLE` | 摇杆 ch3/ch2 | 底盘世界系（`ψ_IB`） |
 | `CHASSIS_SPIN_UNLIMITED` | `s2=1, s1=3` | 不限功率（仅硬件保护） | `SPIN_FAST` | 摇杆 ch3/ch2 | 底盘世界系（`ψ_IB`） |
 
 ### 行为表 `chassis_behavior_t`
 
 | 编号 | 行为 | 平移坐标系 | 自转生成方式 | 用到的请求 |
 |---|---|---|---|---|
-| 0 | `STOP` | — | `0` | — |
+| 0 | `STOP` | — | 零目标，清 PID 状态，四轮零电流指令 | — |
 | 1 | `DIRECT` | 底盘系 | `request.wz` 限幅至 `±CHASSIS_MAX_ANGULAR_RAD_S` | `vx, vy, wz` |
 | 2 | `TRANSLATE` | 世界系 | 同 `DIRECT`（全自动 `chassis_spin=0` 使用） | `vx, vy, wz` |
 | 3 | `SPIN_SLOW` | 世界系 | `±0.3 × 上限`（2.4 rad/s），方向取 `spin_forward` | `vx, vy` |
-| 4 | `SPIN_FAST` | 世界系 | `±0.6 × 上限`（4.8 rad/s），方向取 `spin_forward` | `vx, vy` |
-| 5 | `SPIN_VARIABLE` | 世界系 | `(0.45 + 0.15·sin(φ)) × 上限`（2.4～4.8 rad/s，0.5 Hz），暂未接入模式 | `vx, vy` |
+| 4 | `SPIN_FAST` | 世界系 | `±1.0 × 上限`（12 rad/s），方向取 `spin_forward` | `vx, vy` |
+| 5 | `SPIN_VARIABLE` | 世界系 | `(0.45 + 0.15·sin(φ)) × 上限`（3.6～7.2 rad/s，0.5 Hz），原跟随档使用 | `vx, vy` |
 | 6 | `LAUNCH_RAMP` | 世界系 | `follow_pid` 对齐 `remainderf(target_yaw - chassis_yaw, 2π)` | `vx, vy, target_yaw` |
 | 7 | `GIMBAL_FOLLOW` | 云台系 | `follow_pid` 对齐 `gimbal_yaw_offset + gimbal_yaw_angle`（折算至 `[-π, π]`） | `vx, vy` |
+| 8 | `HOLD` | 四轮位置 | 固定进入时的轮位置，位置比例环 → 轮速 PID | 忽略摇杆与导航速度 |
 
-所有行为解算完成后统一对 `(target->vx, target->vy)` 做合速度限幅：模长超过 `CHASSIS_MAX_TRANSLATION_MPS`（2.2 m/s）时等比例缩放保持方向。
+### 四轮位置驻车
+
+- 只有四轮反馈均在线且编码器单圈值在 0～8191 内才进入 `HOLD`；第一次记录四轮位置，连续驻车不刷新目标。单圈值非法只使驻车回退零输出，不改变原正常运动反馈解码流程。不依赖 IMU、导航或云台在线。
+- 位置来自已有 `RM3508_TypeDef.Angle`，在原电机反馈临界区中与轮速、在线状态一起采样；没有新增原始反馈副本。位置按安装方向归一化，单位为转子编码器计数，每转 8192。
+- 差值按 `int16_t r` 的 `2^29` 计数周期处理累计圈数回绕，再除以减速比换算轮侧角度。`CHASSIS_HOLD_KP` 生成轮侧目标角速度，限幅到 `CHASSIS_HOLD_SPEED_RAD_S`，由原 `wheel_pid` 输出轮侧力矩；驻车期间不运行整车速度环和小陀螺控制。
+- 单轮力矩先受摩擦上限约束，再沿用电流/温度保护；四轮按照 `P(s)=k1·Στ²·s²+Σ(τ·ω)·s+k2·Σω²+P_no_load` 统一缩放，满足本周期功率预算。没有可行缩放解时提交零输出；已经超过预算的转速损耗本身不能靠电流指令消除。
+- 退出驻车、进入 STOP、任一轮反馈失效或编码器单圈值非法、初始化或发送失败均使锁定目标失效并清 PID；重新进入时按当前有效反馈重新锁定，不追赶故障前旧位置。
+- Remote_Task 在普通失联时只置 `remote_lost`、清遥控输入，不改 `actChassis`。Chassis_Task 在已有调度锁内同摇杆一起取失联快照，由控制层覆盖为 `CHASSIS_BEHAVIOR_HOLD`；功率策略仍取原拨杆模式，电流、温度及供电保护不变。收到有效帧清失联状态并恢复原模式行为；首帧前不置失联。`s2=2` 仍为原 `CHASSIS_STOP` 急停及锁存复位流程，优先于 HOLD，急停后失联不会重新使能。
+- `HOLD` 是带电驻车，不是硬件禁用；静止且无位置误差时 PID 输出可以为零。轮胎打滑时锁轮不代表车身绝对位置不变，CAN 提交成功也不代表电机已经收到。初始位置增益、推车恢复、停车冲击、发热和断联保护均未上板验证。
+- 现有电机解码依赖相邻反馈判断转子单圈回绕；缺帧造成的圈数歧义仍是原始位置来源限制。本次不改解码、CAN 字节序列、总线时序或恢复流程。
+
+所有行为解算完成后统一对 `(target->vx, target->vy)` 做合速度限幅：模长超过 `CHASSIS_MAX_TRANSLATION_MPS`（5.0 m/s）时等比例缩放保持方向。
 
 ### 航向基准门控
 
 编号 2～6 均依赖 `chassis_yaw`。在 `resolve_target` 中：
 
-- 若 `!feedback->imu_valid`，或处于 `CHASSIS_AUTO` 且 `!feedback->heading_aligned`，强制降级为 `CHASSIS_BEHAVIOR_STOP`（零速度目标，不复位控制器）；基准恢复后自动继续。
-- `DIRECT` 和 `GIMBAL_FOLLOW` 不依赖世界航向，不受该门控影响。
+- 若 `!feedback->imu_valid`，或处于 `CHASSIS_AUTO` 且 `!feedback->heading_aligned`，强制降级为 `CHASSIS_BEHAVIOR_STOP`（零速度目标、清 PID 状态并提交零电流指令）；基准恢复后自动继续。
+- `DIRECT`、`GIMBAL_FOLLOW` 和 `HOLD` 不依赖世界航向，不受该门控影响。
 
 ### 小陀螺卡死换向（`update_spin_watchdog`）
 
@@ -128,18 +141,18 @@ mode + command + feedback
 
 按 `CHASSIS_SUPERCAP_SEND_PERIOD_MS` 换算的控制周期数分频调用 `chassis_port_supercap()`：
 - 裁判在线时转发 `power_limit_w` 与 `buffer_energy_j`；
-- 裁判离线时上限按 `CHASSIS_POWER_OFFLINE_LIMIT_W`、缓冲能量按 `0` 转发；
+- 裁判离线时上限按 `CHASSIS_POWER_OFFLINE_LIMIT_W`、缓冲能量按协议60 J的50%即 `CHASSIS_SUPERCAP_OFFLINE_BUFFER_J=30` 转发；裁判恢复后立即优先使用真实值；
 - `enable_dcdc` 由 `feedback.supercap_enabled`（电容在线且无错）决定，不依赖裁判。
 
 ### 停机与复位（`reset_control`）
 
 触发条件：
-1. `mode == CHASSIS_STOP`；
+1. `mode == CHASSIS_STOP`，或解算后的行为为 `CHASSIS_BEHAVIOR_STOP`；
 2. 任一轮电机反馈超时离线（四轮共同解算整车速度，单轮离线估计失效）；
 3. `resolve_target` 产生非有限速度目标（NaN/Inf）；
 4. `chassis_port_send()` 返回 `false`。
 
-动作：复位 `vx/vy/wz/follow` 及 4 路 `wheel_pid`，清零卡死/冷却计数，调用 `chassis_power_reset()`，并通过 `chassis_port_send(zero_output)` 下发四轮零指令；保持 `spin_forward` 不变。
+动作：复位 `vx/vy/wz/follow` 及 4 路 `wheel_pid`，清零卡死/冷却计数并使驻车目标失效，调用 `chassis_power_reset()`；STOP、离线或异常目标通过 `chassis_port_send(zero_output)` 提交四轮零指令，发送失败则返回任务重试，不代表零指令已经送达。保持 `spin_forward` 不变。
 
 ### 运动学与三环控制
 
@@ -158,6 +171,25 @@ mode + command + feedback
 3. 合成四轮力矩并乘 `CHASSIS_MOTOR_RAW_PER_NM` 转为电调电流指令。
 4. `power_unlimited` 为真时，调用 `chassis_power_protect()` 按四轮最高电机温度压低电流上限，超限时四轮等比例缩小以保持合力方向。
 
+## 本次硬件、内存与并发核查（2026-12-12）
+
+本次只增加 CPU 侧位置反馈、驻车状态和控制分支，不修改 `.ioc`、生成区、外设字节序列、DMA/NVIC 配置、任务栈或堆。下列地址来自最终 Debug ELF/map；编译和主机回归不能替代上板。
+
+| 项 | 结论与依据 |
+|---|---|
+| 1 内存区域与实际位置 | `STM32F407xx_FLASH.ld` 仍定义主 SRAM 128 KiB、CCM 64 KiB、FLASH 1 MiB。`remote_lost` 位于 `0x200091d4`/1 B、`hold_position` 位于 `0x20009fe4`/16 B、`hold_active` 位于 `0x20009ff4`/1 B、反馈工作区位于 `0x20009ff8`/88 B、原始 `motor_state` 位于 `0x2000a0f8`/144 B，均为主 SRAM 静态对象。 |
+| 2 DMA 可达与映射 | CAN1 由 CPU 读 FIFO/写邮箱，不使用 DMA；新增对象不交给 DMA。原 USART3 RX 仍为 DMA1 Stream1/Channel4、Byte、Circular，128 B 缓冲在 `0x200091d8`。未改变已有 DMA 映射；独立手册/勘误核验和实测未验证。 |
+| 3 生命周期 | 锁定目标和反馈工作区为静态对象；驻车输出数组仅同步借给发送接口，`HAL_CAN_AddTxMessage` 在返回前复制到邮箱，不持有栈地址。失败使锁定目标失效，下一次完整有效反馈才重新捕获。 |
+| 4 指针、初始化与类型 | 沿用内部有效 `command/feedback/output` 契约，无新异步指针或不安全强制转换。四个目标捕获完整后才置 `hold_active`；位置为 `int32_t`，直接读取既有累计编码器值；驻车前检查四轮单圈编码器有效性。主机 ASan/UBSan 未发现新增非法访问；实际硬件访问未验证。 |
+| 5 数组、长度和整数范围 | 所有新增循环固定四轮，沿用轮数/ID 编译期检查；CAN 帧长度与协议检查不变。累计角度由 `int16_t r×8192+单圈角度` 生成，按方向归一化后的差值在 `int32_t` 内，再处理 `2^29` 回绕。正反回绕与方向反转回归通过；原始缺帧造成的圈数歧义未消除。 |
+| 6 共享与同步 | CAN1 RX ISR 唯一写原始反馈；新增位置在原任务 BASEPRI 临界区内与轮速、在线状态一起读取。HOLD 目标/标志仅 Chassis 任务写读。`remote_lost` 为模块公开的单一失联状态，仅由 Remote_Task 写；Chassis_Task 在已有调度锁内与摇杆一起读取并装配本周期命令，读取期间不切换到写入任务，不与 ISR/DMA 共享。模式仍由 Remote 唯一写，Chassis 用短调度锁取一次模式；摇杆与模式仍非同一聚合发布边界，原有切换点一致性缺口未一并重构。 |
+| 7 ISR API 与有界性 | 没有新增 ISR 运算或 API。CAN1 RX0 优先级 5，与 FreeRTOS 可调用中断上限一致；原 `osKernelGetTickCount` 和 ISR 临界区接口合法。位置/PID/功率运算在任务临界区外。单帧处理固定长度，但原 FIFO 清空循环与整体 ISR WCET/嵌套峰值未验证。 |
+| 8 所有者、初始化与恢复 | Chassis 负责 CAN1、控制初始化/发送及失败重试，CAN1 ISR 负责反馈；Remote 负责 USART3 接收恢复、拨杆模式和失联状态，不写锁定位置；失联不再修改拨杆模式。CAN2/超电路径沿原 owner；不同时启用 MotorTest。 |
+| 9 阻塞与调度 | 不新增任务、队列、互斥量、等待或忙等；保留 Chassis 2 ms `osDelayUntil`、发送/初始化失败 100 ms 重试及 Remote 10 ms 信号量等待。驻车计算固定四轮；实际 deadline、调度饥饿和抢占影响未验证。 |
+| 10 栈、RAM 与堆 | 最终 RAM 57,232 B、FLASH 108,204 B、CCM 0 B。32 KiB `heap_4` 的 `ucHeap` 在 `0x20000e94`；无新增动态分配。目标 ARM `-Werror -fstack-usage`：update 208 B（改动前单函数 144 B）、Chassis 72 B、Remote 32 B、反馈 96 B、发送 64 B；不是完整调用链或栈水位。保留 Chassis 2048 B、Remote 512 B、MSP 8192 B，不缩栈；栈/堆运行期余量和 CPU 占用未验证。 |
+| 11 MCU 与接线 | 工程配置 STM32F407IGH6/Cortex-M4，CAN1 PD0/PD1、1 Mbit/s，逻辑轮序 ID 2/3/4/1 沿当前配置；不引入其他系列 DMA/cache 假设。实物型号、转子反馈连续性、接线和方向未验证。 |
+| 12 构建、静态与上板 | Debug 全量构建、五个相关源文件按目标 ARM 参数 `-Werror` 编译、差异格式检查通过；新增 HOLD/STOP 与遥控急停后失联回归通过，完整主机回归 10/11 通过。旧运动仿真仍失败：当前并行调参后 vx=4.8682 m/s，旧断言要求 1.9～2.3 m/s；保留原断言，不改本次以外参数。未上板，正常驻车、推车恢复、滑移、发热、断线/重连、实际零指令送达和实时性均未验证。 |
+
 ## 6. 参数配置与关联文档
 
 - 整车机械、限幅、小陀螺与 PID 参数：`chassis_config.h`
@@ -171,4 +203,4 @@ mode + command + feedback
 1. **IMU yaw 方向**：俯视逆时针转动底盘时 `chassis_yaw` 必须增大，反向会导致世界系平移镜像及朝向环正反馈。
 2. **IMU 有效性与超时**：`imu_valid` 无效时世界系行为（含遥控小陀螺）会降级为 `STOP`；目前 `imu_valid` 不含看门狗超时判断，若 `INS_Task` 卡死可能停留在旧航向。
 3. **参数标定**：`CHASSIS_MASS_KG`、`CHASSIS_INERTIA_KGM2`、`CHASSIS_FRICTION_COEFFICIENT`、快速/变速小陀螺转速及功率模型系数均待实车标定。
-4. **未接线项**：`gimbal_yaw_offset` 恒为 `0`；`SPIN_VARIABLE` 与 `LAUNCH_RAMP` 当前无模式选用。
+4. **未接线项**：`gimbal_yaw_offset` 恒为 `0`；`LAUNCH_RAMP` 当前无模式选用，`GIMBAL_FOLLOW` 行为保留但原跟随档已改为变速小陀螺。

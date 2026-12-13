@@ -12,9 +12,8 @@
 /* 功率预算：虚拟缓冲能量按 (期望上限 - 实测/估算功率) 积分，并受裁判缓冲能量限制。
  * 实测功率来自超级电容；电容离线时由 C620 实际转矩电流和轮速按功率模型估算，再乘保守裕量。 */
 #define CHASSIS_POWER_BUFFER_LIMIT_J      30.0f   /* 虚拟缓冲能量上限，单位 J，须大于 0 */
-#define CHASSIS_POWER_EXCESS_W            15.0f   /* 缓冲满时允许超出功率上限的功率，单位 W；裁判在线和离线都使用 */
 #define CHASSIS_POWER_BOOST_EXCESS_W      50.0f   /* boost 允许超出基础上限的功率，单位 W；沿用旧工程 +50 W，电容在线且无错误时生效 */
-#define CHASSIS_POWER_OFFLINE_LIMIT_W     100.0f   /* 裁判离线时的基础上限，单位 W；沿用原工程哨兵 100 W × 0.85，须按规则核对 */
+#define CHASSIS_POWER_OFFLINE_LIMIT_W     100.0f   /* 裁判离线的台架回退值，单位 W；不代表实时姿态上限或比赛安全保证 */
 #define CHASSIS_POWER_ESTIMATE_MARGIN     1.1f    /* 电容离线时电机反馈估算功率的保守裕量，无单位；待与电容实测对比后调整 */
 
 /* 超级电容放电阈值：电量在起始与全开阈值之间线性放开 boost 功率，裁判离线不影响 boost。 */

@@ -1,4 +1,5 @@
 #include "chassis.h"
+#include "cmsis_os2.h"
 
 #include <math.h>
 
@@ -46,10 +47,14 @@ static uint32_t spin_stuck_limit;
 static uint32_t spin_cooldown_limit;
 static float spin_phase;
 static float spin_phase_step;
+static int32_t hold_position[CHASSIS_MOTOR_COUNT];
+static bool hold_active;
+
+_Static_assert(CHASSIS_HOLD_KP >= 0.0f && CHASSIS_HOLD_SPEED_RAD_S > 0.0f, "驻车比例增益须非负，轮速上限须为正");
 
 static void reset_control(void);
 static void update_spin_watchdog(chassis_behavior_t behavior, const chassis_feedback_t *feedback);
-static void resolve_target(chassis_mode_t mode, const chassis_command_t *command,
+static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_command_t *command,
                            const chassis_feedback_t *feedback, chassis_velocity_t *target);
 
 bool chassis_init(float period_s)
@@ -91,7 +96,17 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
     static qcp_workspace_t qcp_workspace;
     static chassis_velocity_t target;
 
-    const chassis_mode_t mode = actChassis;
+    chassis_mode_t mode = CHASSIS_STOP;
+    /* 模式只有任务侧写入，短调度锁固定本周期值；失败时保持零输出模式。 */
+    const int32_t lock_state = osKernelLock();
+    if (lock_state >= 0)
+    {
+        mode = actChassis;
+    }
+    if (lock_state == 0)
+    {
+        (void)osKernelRestoreLock(lock_state);
+    }
     const bool power_unlimited = mode == CHASSIS_FREE_UNLIMITED || mode == CHASSIS_FOLLOW_UNLIMITED|| mode == CHASSIS_SPIN_UNLIMITED;
     bool motors_online = true;
 
@@ -109,7 +124,7 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
         cap_send_cycle = 0U;
         chassis_port_supercap(
             feedback.referee_online ? (uint16_t)feedback.power_limit_w : (uint16_t)CHASSIS_POWER_OFFLINE_LIMIT_W,
-            feedback.referee_online ? (uint16_t)feedback.buffer_energy_j : 0U,
+            feedback.referee_online ? (uint16_t)feedback.buffer_energy_j : CHASSIS_SUPERCAP_OFFLINE_BUFFER_J,
             feedback.supercap_online,
             feedback.supercap_enabled);
     }
@@ -121,13 +136,83 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
         return chassis_port_send(zero_output);
     }
 
-    resolve_target(mode, command, &feedback, &target);
-    if (!isfinite(target.vx) || !isfinite(target.vy) || !isfinite(target.wz))
+    const chassis_behavior_t behavior = resolve_target(mode, command, &feedback, &target);
+    if (behavior == CHASSIS_BEHAVIOR_STOP || (behavior == CHASSIS_BEHAVIOR_HOLD && !feedback.position_valid)
+        || !isfinite(target.vx) || !isfinite(target.vy) || !isfinite(target.wz))
     {
         reset_control();
         return chassis_port_send(zero_output);
     }
+    if (hold_active && behavior != CHASSIS_BEHAVIOR_HOLD)
+    {
+        reset_control();
+    }
+    if (behavior == CHASSIS_BEHAVIOR_HOLD && !hold_active)
+    {
+        reset_control();
+        for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
+        {
+            hold_position[i] = feedback.motors[i].position;
+        }
+        hold_active = true;
+    }
     const float power_limit_w = chassis_power_limit(power_unlimited, !power_unlimited, &feedback);
+
+    if (behavior == CHASSIS_BEHAVIOR_HOLD)
+    {
+        float wheel_output[CHASSIS_MOTOR_COUNT];
+        const float friction_torque = CHASSIS_FRICTION_COEFFICIENT * CHASSIS_MASS_KG * CHASSIS_GRAVITY_MPS2
+            * CHASSIS_WHEEL_RADIUS_M / 4.0f;
+        for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
+        {
+            int32_t position_error = hold_position[i] - feedback.motors[i].position;
+            /* 原始累计圈数为 int16_t，按 2^29 个转子编码器计数处理其正反回绕。 */
+            if (position_error > 268435456)
+            {
+                position_error -= 536870912;
+            }
+            else if (position_error < -268435456)
+            {
+                position_error += 536870912;
+            }
+            const float speed_reference = float_constrain(CHASSIS_HOLD_KP * (float)position_error
+                * (TWO_PI / (8192.0f * CHASSIS_MOTOR_REDUCTION_RATIO)),
+                -CHASSIS_HOLD_SPEED_RAD_S, CHASSIS_HOLD_SPEED_RAD_S);
+            wheel_output[i] = float_constrain(pid_calculator_update(&wheel_pid[i],
+                speed_reference - feedback.motors[i].speed_rad_s), -friction_torque, friction_torque)
+                * CHASSIS_MOTOR_RAW_PER_NM;
+        }
+        chassis_power_protect(wheel_output, &feedback);
+
+        /* 复用功率系数工作区，四轮力矩统一缩放，0/3/5 分别为二次项、一次项与常数项。 */
+        power_coeffs[0] = 0.0f;
+        power_coeffs[3] = 0.0f;
+        power_coeffs[5] = CHASSIS_POWER_NO_LOAD_W - power_limit_w;
+        for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
+        {
+            const float torque_nm = wheel_output[i] / CHASSIS_MOTOR_RAW_PER_NM;
+            power_coeffs[0] += CHASSIS_POWER_K1 * torque_nm * torque_nm;
+            power_coeffs[3] += torque_nm * feedback.motors[i].speed_rad_s;
+            power_coeffs[5] += CHASSIS_POWER_K2 * feedback.motors[i].speed_rad_s * feedback.motors[i].speed_rad_s;
+        }
+        if (power_coeffs[0] > 0.0f && power_coeffs[0] + power_coeffs[3] + power_coeffs[5] > 0.0f)
+        {
+            const float discriminant = power_coeffs[3] * power_coeffs[3] - 4.0f * power_coeffs[0] * power_coeffs[5];
+            /* 原输出已超预算且可行区间在 s>1 时，0～1 内无可行缩放，回退零输出。 */
+            const float scale = discriminant >= 0.0f && power_coeffs[3] >= -2.0f * power_coeffs[0]
+                ? float_constrain((sqrtf(discriminant) - power_coeffs[3]) / (2.0f * power_coeffs[0]), 0.0f, 1.0f) : 0.0f;
+            for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
+            {
+                wheel_output[i] *= scale;
+            }
+        }
+        if (!chassis_port_send(wheel_output))
+        {
+            reset_control();
+            return false;
+        }
+        return true;
+    }
 
     const float measured_vx = (-feedback.motors[0].speed_rad_s - feedback.motors[1].speed_rad_s
         + feedback.motors[2].speed_rad_s + feedback.motors[3].speed_rad_s) * VELOCITY_SCALE;
@@ -215,6 +300,7 @@ static void reset_control(void)
     }
     spin_stuck_cycles = 0U;
     spin_cooldown_cycles = 0U;
+    hold_active = false;
     chassis_power_reset();
 }
 
@@ -260,7 +346,7 @@ static void update_spin_watchdog(chassis_behavior_t behavior, const chassis_feed
     spin_stuck_cycles = 0U;
 }
 
-static void resolve_target(chassis_mode_t mode, const chassis_command_t *command,
+static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_command_t *command,
                            const chassis_feedback_t *feedback, chassis_velocity_t *target)
 {
     chassis_behavior_t behavior;
@@ -312,7 +398,7 @@ static void resolve_target(chassis_mode_t mode, const chassis_command_t *command
         break;
 
     case CHASSIS_FOLLOW_UNLIMITED:
-        behavior = CHASSIS_BEHAVIOR_GIMBAL_FOLLOW;
+        behavior = CHASSIS_BEHAVIOR_SPIN_VARIABLE;
         request.vx = command->stick_x * CHASSIS_MAX_TRANSLATION_MPS;
         request.vy = command->stick_y * CHASSIS_MAX_TRANSLATION_MPS;
         request.wz = 0.0f;
@@ -337,8 +423,13 @@ static void resolve_target(chassis_mode_t mode, const chassis_command_t *command
         break;
     }
 
+    if (mode != CHASSIS_STOP && command->remote_lost)
+    {
+        behavior = CHASSIS_BEHAVIOR_HOLD;
+    }
+
     /* 依赖世界系的行为在航向无效或全自动未对齐时降级停止。 */
-    if (behavior != CHASSIS_BEHAVIOR_STOP && behavior != CHASSIS_BEHAVIOR_DIRECT
+    if (behavior != CHASSIS_BEHAVIOR_STOP && behavior != CHASSIS_BEHAVIOR_HOLD && behavior != CHASSIS_BEHAVIOR_DIRECT
         && behavior != CHASSIS_BEHAVIOR_GIMBAL_FOLLOW
         && (!feedback->imu_valid || (mode == CHASSIS_AUTO && !feedback->heading_aligned)))
     {
@@ -350,12 +441,16 @@ static void resolve_target(chassis_mode_t mode, const chassis_command_t *command
     switch (behavior)
     {
     case CHASSIS_BEHAVIOR_STOP:
-    {
         target->vx = 0.0f;
         target->vy = 0.0f;
         target->wz = 0.0f;
-        break;
-    }
+        return CHASSIS_BEHAVIOR_STOP;
+
+    case CHASSIS_BEHAVIOR_HOLD:
+        target->vx = 0.0f;
+        target->vy = 0.0f;
+        target->wz = 0.0f;
+        return CHASSIS_BEHAVIOR_HOLD;
 
     case CHASSIS_BEHAVIOR_DIRECT:
     {
@@ -448,14 +543,18 @@ static void resolve_target(chassis_mode_t mode, const chassis_command_t *command
         break;
     }
 
+    default:
+        target->vx = 0.0f;
+        target->vy = 0.0f;
+        target->wz = 0.0f;
+        return CHASSIS_BEHAVIOR_STOP;
     }
 
+    const float speed = hypotf(target->vx, target->vy);
+    if (speed > CHASSIS_MAX_TRANSLATION_MPS)
     {
-        const float speed = hypotf(target->vx, target->vy);
-        if (speed > CHASSIS_MAX_TRANSLATION_MPS)
-        {
-            target->vx *= CHASSIS_MAX_TRANSLATION_MPS / speed;
-            target->vy *= CHASSIS_MAX_TRANSLATION_MPS / speed;
-        }
+        target->vx *= CHASSIS_MAX_TRANSLATION_MPS / speed;
+        target->vy *= CHASSIS_MAX_TRANSLATION_MPS / speed;
     }
+    return behavior;
 }

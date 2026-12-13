@@ -32,5 +32,6 @@
 
 /* 超级电容板硬件通信节奏。 */
 #define CHASSIS_SUPERCAP_SEND_PERIOD_MS    30U       /* 电容指令转发周期，单位 ms，沿用旧工程 */
+#define CHASSIS_SUPERCAP_OFFLINE_BUFFER_J  30U       /* 裁判离线时发送协议缓冲上限60 J的50%；在线优先使用真实缓冲能量 */
 
 #endif

@@ -75,6 +75,7 @@ typedef enum {
 } InputMode_e;
 
 extern RC_Ctl_t rc_data;
+extern bool remote_lost; /* Remote_Task 唯一写入，任务读取须保护快照；首帧前为 false。 */
 
 typedef void (*RemoteControlCallback)(const Remote *rc);
 typedef void (*MouseKeyCallback)(const Mouse *mouse, Key_t key, Key_t lastkey);

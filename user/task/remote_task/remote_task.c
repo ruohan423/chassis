@@ -37,7 +37,7 @@ static uint8_t frame_length;
 static uint8_t received_data[REMOTE_DMA_BUFFER_SIZE];
 static uint32_t last_byte_tick;
 static bool has_valid_frame;
-static bool stop_latched;  /* 仅 s2=2 急停置位；链路超时进入的停止态不锁存，恢复后按拨杆直接回到对应模式。 */
+static bool stop_latched;  /* 仅 s2=2 急停置位；普通链路超时进入 HOLD 不锁存，恢复后按拨杆直接回到对应模式。 */
 
 static void process_received_data(const uint8_t *data, uint16_t data_length);
 static void on_remote(const Remote *rc);
@@ -53,6 +53,7 @@ void Remote_Task(void *argument)
     bool uart_started = uart_rx_start(&remote_uart_rx);
     frame_length = 0U;
     has_valid_frame = false;
+    remote_lost = false;
 
     for (;;)
     {
@@ -84,7 +85,8 @@ void Remote_Task(void *argument)
         if (has_valid_frame && watchdog_is_expired(WATCH_REMOTE))
         {
             remote_clear();
-            actChassis = CHASSIS_STOP;
+            /* 只发布失联状态，不改拨杆模式；底盘以 HOLD 行为覆盖，CHASSIS_STOP 仍优先。 */
+            remote_lost = true;
             frame_length = 0U;
             has_valid_frame = false;
             CanCom_NotifyRemote();
@@ -106,6 +108,7 @@ static void process_received_data(const uint8_t *data, uint16_t data_length)
             remote_rx(frame);
             /* 数据及其新鲜度先发布，再唤醒优先级更高的 CAN 任务。 */
             watchdog_control_feed(WATCH_REMOTE);
+            remote_lost = false;
             CanCom_NotifyRemote();
             frame_length = 0U;
         }

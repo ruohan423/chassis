@@ -22,7 +22,6 @@
 #define TWO_PI 6.28318530718f
 
 #define SUPERCAP_PROBE_MS    500U   /* 电容离线时的探测窗口，单位 ms；窗口内按转发周期发送，之后停发，避免无节点时 CAN2 反复错误。 */
-#define SUPERCAP_REENABLE_MS 2000U  /* 电容持续离线超过该时间视为掉电重启，单位 ms；重新上线时重发使能与重启帧。 */
 
 _Static_assert(configTICK_RATE_HZ == 1000U, "底盘超时毫秒参数要求内核时钟为 1000 Hz");
 _Static_assert(CHASSIS_MOTOR_COUNT == 4U, "底盘控制器按四轮实现");
@@ -49,6 +48,7 @@ static const float motor_directions[CHASSIS_MOTOR_COUNT] = {
 };
 static motor_state_t motor_state[CHASSIS_MOTOR_COUNT];
 static bool supercap_enable_sent;
+static user_can_tx_t supercap_enable_tx;
 static bool supercap_offline_timed;
 static uint32_t supercap_offline_tick;
 
@@ -100,41 +100,48 @@ void chassis_port_supercap(uint16_t power_limit_w, uint16_t buffer_energy_j,
 
     if (!supercap_online)
     {
+        if (supercap_enable_tx.state == USER_CAN_TX_SUBMITTED || supercap_enable_tx.state == USER_CAN_TX_ABORTING)
+        {
+            (void)user_can_abort(&hcan2, &supercap_enable_tx);
+        }
+        user_can_poll(&hcan2, &supercap_enable_tx);
         if (!supercap_offline_timed)
         {
             supercap_offline_tick = now_tick;
             supercap_offline_timed = true;
         }
-        /* 持续离线较久视为掉电重启，重新上线时重发使能帧。 */
-        if (supercap_enable_sent && now_tick - supercap_offline_tick >= SUPERCAP_REENABLE_MS)
-        {
-            supercap_enable_sent = false;
-        }
         /* 仅在探测窗口内发帧，之后停发避免无节点时总线报错。 */
         if (now_tick - supercap_offline_tick < SUPERCAP_PROBE_MS)
         {
-            supercap_build_cmd(frame, power_limit_w, buffer_energy_j, false);
+            supercap_build_cmd(frame, power_limit_w, buffer_energy_j, SUPERCAP_NEW_FEEDBACK, 0U);
             (void)user_can_send(&hcan2, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH);
         }
         return;
     }
 
     supercap_offline_timed = false;
+    user_can_poll(&hcan2, &supercap_enable_tx);
+    if (supercap_enable_tx.state == USER_CAN_TX_SUBMITTED || supercap_enable_tx.state == USER_CAN_TX_ABORTING)
+    {
+        return;
+    }
+    supercap_enable_sent = supercap_enable_sent || supercap_enable_tx.state == USER_CAN_TX_COMPLETE;
 
     if (!supercap_enable_sent)
     {
         if (!enable_dcdc)
         {
-            supercap_build_cmd(frame, power_limit_w, buffer_energy_j, false);
+            supercap_build_cmd(frame, power_limit_w, buffer_energy_j, SUPERCAP_NEW_FEEDBACK, 0U);
             (void)user_can_send(&hcan2, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH);
             return;
         }
         supercap_build_enable(frame);
-        supercap_enable_sent = user_can_send(&hcan2, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH) == HAL_OK;
+        (void)user_can_submit(&hcan2, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH, &supercap_enable_tx);
         return;
     }
 
-    supercap_build_cmd(frame, power_limit_w, buffer_energy_j, enable_dcdc);
+    supercap_build_cmd(frame, power_limit_w, buffer_energy_j,
+                       SUPERCAP_NEW_FEEDBACK | (enable_dcdc ? SUPERCAP_ENABLE_DCDC : 0U), 0U);
     (void)user_can_send(&hcan2, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH);
 }
 
@@ -187,6 +194,7 @@ void chassis_port_feedback(uint32_t tick, bool use_world_heading, chassis_feedba
     }
 
     const float rpm_to_rad_s = 3.14159265f / (30.0f * CHASSIS_MOTOR_REDUCTION_RATIO);
+    feedback->position_valid = true;
     taskENTER_CRITICAL();
     const uint32_t motor_tick = osKernelGetTickCount();
     for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
@@ -195,6 +203,11 @@ void chassis_port_feedback(uint32_t tick, bool use_world_heading, chassis_feedba
             ? -(int32_t)motor_state[i].raw.TorqueCurrent
             : (int32_t)motor_state[i].raw.TorqueCurrent;
         feedback->motors[i].speed_rad_s = (float)motor_state[i].raw.Speed * motor_directions[i] * rpm_to_rad_s;
+        feedback->motors[i].position = motor_directions[i] < 0.0f ? -motor_state[i].raw.Angle : motor_state[i].raw.Angle;
+        if (motor_state[i].raw.MchanicalAngle >= 8192U)
+        {
+            feedback->position_valid = false;
+        }
         feedback->motors[i].torque_current = (int16_t)(torque > 32767 ? 32767 : torque);
         feedback->motors[i].temperature_c = motor_state[i].raw.temp;
         feedback->motors[i].online = motor_state[i].has_feedback

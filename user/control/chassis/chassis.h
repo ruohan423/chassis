@@ -11,13 +11,13 @@ typedef enum
     CHASSIS_AUTO,             /* 全自动（限功率） */
     CHASSIS_SPIN,             /* 小陀螺（限功率） */
     CHASSIS_FREE_UNLIMITED,   /* 自由控制（不限功率） */
-    CHASSIS_FOLLOW_UNLIMITED, /* 跟随云台（不限功率） */
+    CHASSIS_FOLLOW_UNLIMITED, /* 原跟随档位，现为变速小陀螺（不限功率） */
     CHASSIS_SPIN_UNLIMITED,   /* 小陀螺（不限功率） */
 } chassis_mode_t;
 
 typedef enum
 {
-    CHASSIS_BEHAVIOR_STOP = 0,          /* 停止 */
+    CHASSIS_BEHAVIOR_STOP = 0,          /* 零目标、零 PID 输出 */
     CHASSIS_BEHAVIOR_DIRECT = 1,        /* 底盘系直控 */
     CHASSIS_BEHAVIOR_TRANSLATE = 2,     /* 世界系直控 */
     CHASSIS_BEHAVIOR_SPIN_SLOW = 3,     /* 慢速小陀螺 */
@@ -25,6 +25,7 @@ typedef enum
     CHASSIS_BEHAVIOR_SPIN_VARIABLE = 5, /* 变速小陀螺 */
     CHASSIS_BEHAVIOR_LAUNCH_RAMP = 6,   /* 单面对齐 */
     CHASSIS_BEHAVIOR_GIMBAL_FOLLOW = 7, /* 跟随云台 */
+    CHASSIS_BEHAVIOR_HOLD = 8,          /* 四轮位置驻车 */
 } chassis_behavior_t;
 
 extern volatile chassis_mode_t actChassis;
@@ -34,6 +35,7 @@ typedef struct
     float stick_x;                   /* 摇杆 x，-1～1 */
     float stick_y;                   /* 摇杆 y，-1～1 */
     float stick_wz;                  /* 摇杆自转，-1～1 */
+    bool remote_lost;                /* 遥控失联，覆盖为 HOLD 行为；不覆盖 CHASSIS_STOP */
     bool nav_online;                 /* 上位机在线 */
     float nav_vx;                    /* 上位机 x 速度，m/s */
     float nav_vy;                    /* 上位机 y 速度，m/s */

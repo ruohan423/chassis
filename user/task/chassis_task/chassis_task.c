@@ -68,13 +68,15 @@ void Chassis_Task(void *argument)
         }
         world_heading_nav(command.nav_online);
 
-        /* 遥控器任务写入摇杆数据，这里只在调度锁内复制三个通道；未获得保护时按摇杆回中处理。 */
+        /* 调度锁内复制摇杆与遥控失联状态；未获得保护时按摇杆回中处理。 */
         int16_t stick_x = 0;
         int16_t stick_y = 0;
         int16_t stick_wz = 0;
+        command.remote_lost = false;
         const int32_t lock_state = osKernelLock();
         if (lock_state >= 0)
         {
+            command.remote_lost = remote_lost;
             stick_x = (int16_t)(rc_data.rc.ch3 - RC_STICK_OFFSET);
             stick_y = (int16_t)(rc_data.rc.ch2 - RC_STICK_OFFSET);
             stick_wz = (int16_t)(rc_data.rc.ch1 - RC_STICK_OFFSET);

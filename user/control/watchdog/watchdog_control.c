@@ -5,7 +5,7 @@
 #include "judge.h"
 #include "watchdog.h"
 
-#define REMOTE_WATCHDOG_TIMEOUT_MS 100U  /* 遥控链路超时，单位 ms；超时后 Remote_Task 清遥控数据并进入不锁存的停止态。 */
+#define REMOTE_WATCHDOG_TIMEOUT_MS 100U  /* 遥控链路超时，单位 ms；Remote_Task 清输入并发布失联，底盘以不锁存的 HOLD 行为覆盖，拨杆模式不变。 */
 #define IMU_WATCHDOG_TIMEOUT_MS    100U  /* 姿态任务活动指示超时，单位 ms；不代表底层每次采样均有效。 */
 #define NAV_WATCHDOG_TIMEOUT_MS    200U  /* 上位机导航指令超时，单位 ms；超时后 Chassis_Task 复位导航速度、目标朝向和行为请求。 */
 #define HOST_WATCHDOG_TIMEOUT_MS   200U  /* 上位机链路指示超时，单位 ms；仅驱动指示灯，不代替导航和云台指令各自的失效保护。 */

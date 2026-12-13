@@ -1,8 +1,5 @@
 #include "super_capacitor.h"
 
-#include <math.h>
-#include <string.h>
-
 #include "cmsis_os2.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -16,17 +13,13 @@ static bool has_rx;
 
 void supercap_update_status(const uint8_t *data)
 {
-    float chassis_power_w;
-    memcpy(&chassis_power_w, &data[1], sizeof(chassis_power_w));
-    if (!isfinite(chassis_power_w))
-    {
-        return;
-    }
-
     const uint32_t tick = osKernelGetTickCount();
     const UBaseType_t saved_mask = taskENTER_CRITICAL_FROM_ISR();
-    capacitor_data.chassis_power_w = chassis_power_w;
+    capacitor_data.chassis_power_w = (float)((uint16_t)data[1] | ((uint16_t)data[2] << 8U)) / 64.0f - 256.0f;
+    capacitor_data.referee_power_w = (float)((uint16_t)data[3] | ((uint16_t)data[4] << 8U)) / 64.0f - 256.0f;
+    capacitor_data.chassis_limit_w = (uint16_t)data[5] | ((uint16_t)data[6] << 8U);
     capacitor_data.cap_energy = data[7];
+    capacitor_data.status_code = data[0];
     capacitor_data.error = data[0] != 0U;
     last_rx_tick = tick;
     has_rx = true;
@@ -42,21 +35,22 @@ void supercap_get_data(supercap_data_t *data)
     taskEXIT_CRITICAL();
 }
 
-void supercap_build_cmd(uint8_t *data, uint16_t power_limit_w, uint16_t buffer_energy_j, bool enable_dcdc)
+void supercap_build_cmd(uint8_t *data, uint16_t power_limit_w, uint16_t buffer_energy_j, uint8_t flags, uint8_t charge_ratio)
 {
-    data[0] = enable_dcdc ? 0x01U : 0U;
+    data[0] = flags & (SUPERCAP_ENABLE_DCDC | SUPERCAP_RESTART | SUPERCAP_CLEAR_ERROR | SUPERCAP_CHARGE_LIMIT | SUPERCAP_NEW_FEEDBACK);
     data[1] = (uint8_t)(power_limit_w & 0xFFU);
     data[2] = (uint8_t)(power_limit_w >> 8U);
     data[3] = (uint8_t)(buffer_energy_j & 0xFFU);
     data[4] = (uint8_t)(buffer_energy_j >> 8U);
-    data[5] = 0U;
+    data[5] = charge_ratio;
     data[6] = 0U;
     data[7] = 0U;
 }
 
 void supercap_build_enable(uint8_t *data)
 {
-    data[0] = 0x03U;
+    /* 保留既有单次使能加重启帧及其余零字段，只增加新版反馈请求。 */
+    data[0] = SUPERCAP_ENABLE_DCDC | SUPERCAP_RESTART | SUPERCAP_NEW_FEEDBACK;
     data[1] = 0U;
     data[2] = 0U;
     data[3] = 0U;

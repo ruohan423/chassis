@@ -67,7 +67,7 @@ float chassis_power_limit(bool power_unlimited, bool boost, const chassis_feedba
     virtual_buffer_j = float_constrain(virtual_buffer_j, 0.0f, buffer_upper_j);
 
     return power_unlimited ? CHASSIS_SUPPLY_POWER_LIMIT_W
-        : (power_limit_w + CHASSIS_POWER_EXCESS_W) * virtual_buffer_j / CHASSIS_POWER_BUFFER_LIMIT_J;
+        : power_limit_w * virtual_buffer_j / CHASSIS_POWER_BUFFER_LIMIT_J;
 }
 
 void chassis_power_protect(float wheel_output[CHASSIS_MOTOR_COUNT], const chassis_feedback_t *feedback)

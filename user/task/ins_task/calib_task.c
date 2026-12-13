@@ -1,8 +1,7 @@
-/* CubeMX 创建说明：CAL_ON_STARTUP 非零时由用户创建一次性校准线程。
- * 名称 calib_task，入口 Calib_Task，句柄 calib_taskHandle，优先级 osPriorityAboveNormal。
- * 栈 2048 字节；若界面以 32 位字填写栈大小，填 512。
- * 入口先等待线程标志，由 INS 的 Calib_TaskStart 通知；无需独立信号量。
- * CAL_ON_STARTUP 为零时无需创建；校准结束后本线程退出，不与 INS 并发读传感器。
+/* 按用户授权参考例程：INS 启动时由 Calib_TaskStart 创建一次性线程，无需 CubeMX 校准对象。
+ * 名称 calib_task，入口 Calib_Task，优先级 osPriorityAboveNormal，栈 2048 字节。
+ * 栈取自参考配置，完整调用链峰值和实测水位待验证；无需信号量或公开线程句柄。
+ * CAL_ON_STARTUP 为零时不创建；结果发布后退出，INS 等待结果期间不读传感器。
  */
 #include "calib_task.h"
 
@@ -16,18 +15,20 @@
 #include "buzzer.h"
 #include "heater.h"
 
-static volatile bool calibration_ready;
-static volatile bool calibration_failed;
+static bool calibration_ready;
+static bool calibration_failed;
 static float calibrated_bias[CAL_AXES];
 static float calibrated_sigma;
 static float sensor_temp_c;
 static cal_session_cfg_t calibration_config;
 static cal_session_t calibration_session;
 
-#define CALIB_START_FLAG 1U  /* 通知已创建的校准线程开始一次启动校准。 */
-
 #if CAL_ON_STARTUP != 0U
-extern osThreadId_t calib_taskHandle;
+static const osThreadAttr_t calib_attributes = {
+    .name = "calib_task",
+    .stack_size = 2048U,
+    .priority = osPriorityAboveNormal,
+};
 #endif
 
 static bool run_gyro_cal(void);
@@ -35,35 +36,38 @@ static bool run_gyro_cal(void);
 void Calib_Task(void *argument)
 {
     (void)argument;
-    calibration_ready = false;
-    calibration_failed = false;
+    bool success = false;
 
-    const uint32_t flags = osThreadFlagsWait(CALIB_START_FLAG, osFlagsWaitAny, osWaitForever);
-    if ((flags & osFlagsError) != 0U || !heater_init() || !buzzer_init())
+    if (heater_init() && buzzer_init())
     {
-        calibration_failed = true;
+        success = run_gyro_cal();
+        buzzer_play(success ? BUZZER_TONE_SUCCESS : BUZZER_TONE_ERROR);
+        if (!success)
+        {
+            heater_stop();
+        }
     }
-    else if (run_gyro_cal())
-    {
-        buzzer_play(BUZZER_TONE_SUCCESS);
-    }
-    else
-    {
-        calibration_failed = true;
-        buzzer_play(BUZZER_TONE_ERROR);
-        heater_stop();
-    }
-#if CAL_ON_STARTUP != 0U
-    calib_taskHandle = NULL;
-#endif
+
+    /* 外设操作全部结束后再交接结果；仅任务参与，入口保证内核运行且未锁调度。 */
+    (void)osKernelLock();
+    calibration_ready = success;
+    calibration_failed = !success;
+    (void)osKernelUnlock();
     osThreadExit();
 }
 
-/* 仅在 INS 启动阶段调用一次；校准采样完成后 INS 才开始读 IMU。 */
+/* 仅在 INS 启动阶段调用一次；状态先于线程创建初始化，不保留退出后的无效句柄。 */
 bool Calib_TaskStart(void)
 {
 #if CAL_ON_STARTUP != 0U
-    return (osThreadFlagsSet(calib_taskHandle, CALIB_START_FLAG) & osFlagsError) == 0U;
+    calibration_ready = false;
+    calibration_failed = false;
+    if (osThreadNew(Calib_Task, NULL, &calib_attributes) == NULL)
+    {
+        calibration_failed = true;
+        return false;
+    }
+    return true;
 #else
     return false;
 #endif
@@ -71,12 +75,18 @@ bool Calib_TaskStart(void)
 
 bool Calib_IsReady(void)
 {
-    return calibration_ready;
+    (void)osKernelLock();
+    const bool ready = calibration_ready;
+    (void)osKernelUnlock();
+    return ready;
 }
 
 bool Calib_IsFailed(void)
 {
-    return calibration_failed;
+    (void)osKernelLock();
+    const bool failed = calibration_failed;
+    (void)osKernelUnlock();
+    return failed;
 }
 
 void Calib_ReadImu(float *gyro, float *accel, float *temperature_c)
@@ -136,7 +146,6 @@ static bool run_gyro_cal(void)
             const gyro_bias_t *result = cal_session_result(&calibration_session);
             for (uint32_t axis = 0U; axis < CAL_AXES; ++axis) calibrated_bias[axis] = result->bias[axis];
             calibrated_sigma = fmaxf(result->sigma, GYRO_SIGMA_MIN);
-            calibration_ready = true;
             return true;
         }
         if (status >= CAL_GYR_MOTION) return false;

@@ -2,6 +2,7 @@
 #include "cmsis_os2.h"
 
 RC_Ctl_t rc_data = {.rc = {1024, 1024, 1024, 1024, 1, 1}};
+bool remote_lost;
 
 /* 通道合法范围取 DT7&DR16 用户手册的最小值 364、最大值 1684，仅用于识别错位帧。 */
 #define REMOTE_CHANNEL_MIN 364U

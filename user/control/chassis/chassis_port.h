@@ -9,6 +9,7 @@
 typedef struct
 {
     float speed_rad_s;      /* 轮侧角速度，rad/s */
+    int32_t position;       /* 归一化转子累计编码器计数，每转 8192，按 2^29 个计数回绕 */
     int16_t torque_current; /* 归一化转矩电流原始值 */
     uint8_t temperature_c;  /* 电机温度，℃ */
     bool online;            /* 电机反馈未超时 */
@@ -31,6 +32,7 @@ typedef struct
     bool imu_valid;
     bool heading_aligned;
     bool gimbal_online;
+    bool position_valid;    /* 四轮编码器单圈值均有效 */
 } chassis_feedback_t;
 
 bool chassis_port_init(void);

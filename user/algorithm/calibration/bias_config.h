@@ -2,9 +2,9 @@
 #define VQF_BIAS_CFG_H
 
 /* 使用静止校准结果替换这些值，单位为 rad/s。 */
-#define GYR_BIAS_X     0.00061f   /* 不执行启动校准时使用的陀螺仪 X 轴零偏，单位 rad/s */
-#define GYR_BIAS_Y     0.00151f  /* 不执行启动校准时使用的陀螺仪 Y 轴零偏，单位 rad/s*/
-#define GYR_BIAS_Z    -0.00179f  /* 不执行启动校准时使用的陀螺仪 Z 轴零偏，单位 rad/s*/
+#define GYR_BIAS_X     0.00154f   /* 不执行启动校准时使用的陀螺仪 X 轴零偏，单位 rad/s */
+#define GYR_BIAS_Y     -0.00397f  /* 不执行启动校准时使用的陀螺仪 Y 轴零偏，单位 rad/s*/
+#define GYR_BIAS_Z     -0.0007f  /* 不执行启动校准时使用的陀螺仪 Z 轴零偏，单位 rad/s*/
 #define GYR_BIAS_SIGMA 0.0175000001f    /* 固定零偏先验的标准差，同时作为静止校准三轴最大标准差上限，单位 rad/s*/
 #define GYRO_SIGMA_MIN 0.0175f          /* 传入姿态滤波器的零偏标准差下限，单位 rad/s，须为正 */
 
