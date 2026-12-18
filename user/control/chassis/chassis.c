@@ -1,6 +1,7 @@
 #include "chassis.h"
 #include "cmsis_os2.h"
 
+#include <float.h>
 #include <math.h>
 
 #include "chassis_config.h"
@@ -37,6 +38,7 @@ static pid_calculator_t vx_pid;
 static pid_calculator_t vy_pid;
 static pid_calculator_t wz_pid;
 static pid_calculator_t wheel_pid[CHASSIS_MOTOR_COUNT];
+static pid_calculator_t hold_pid[CHASSIS_MOTOR_COUNT];
 static pid_calculator_t follow_pid;
 static uint32_t cap_send_period;
 static uint32_t cap_send_cycle;
@@ -49,10 +51,41 @@ static float spin_phase;
 static float spin_phase_step;
 static int32_t hold_position[CHASSIS_MOTOR_COUNT];
 static bool hold_active;
+static uint32_t auto_hold_cycles;
+static uint32_t auto_hold_confirm_limit;
+static bool auto_hold_active;
+static volatile uint32_t diag_packed;
 
-_Static_assert(CHASSIS_HOLD_KP >= 0.0f && CHASSIS_HOLD_SPEED_RAD_S > 0.0f, "驻车比例增益须非负，轮速上限须为正");
+static void publish_diag(chassis_mode_t mode, chassis_behavior_t behavior,
+                         bool power_unlimited, bool zero_cmd_path)
+{
+    diag_packed = ((uint32_t)mode & 0xFFU)
+        | (((uint32_t)behavior & 0xFFU) << 8U)
+        | (power_unlimited ? (1UL << 16U) : 0UL)
+        | (zero_cmd_path ? (1UL << 17U) : 0UL);
+}
+
+_Static_assert(CHASSIS_HOLD_KP >= 0.0f && CHASSIS_HOLD_KI >= 0.0f && CHASSIS_HOLD_KD >= 0.0f
+               && CHASSIS_HOLD_I_OUT_MAX >= 0.0f && CHASSIS_HOLD_I_SPLIT_MAX > 0.0f
+               && CHASSIS_HOLD_SPEED_RAD_S > 0.0f, "驻车位置环参数配置非法");
+_Static_assert(CHASSIS_AUTO_HOLD_ENABLE == 0 || CHASSIS_AUTO_HOLD_ENABLE == 1, "DIRECT 自动驻车开关须为 0 或 1");
+_Static_assert(CHASSIS_AUTO_HOLD_VX_MPS > 0.0f && CHASSIS_AUTO_HOLD_VY_MPS > 0.0f
+               && CHASSIS_AUTO_HOLD_WZ_RAD_S > 0.0f && CHASSIS_AUTO_HOLD_CONFIRM_S > 0.0f,
+               "DIRECT 自动驻车阈值与确认时间须为正");
+_Static_assert(CHASSIS_TRANSLATION_I_OUT_MAX >= 0.0f && CHASSIS_TRANSLATION_I_SPLIT_MAX > 0.0f, "平移积分限幅须非负且分离阈值须为正");
+_Static_assert(CHASSIS_ANGULAR_I_OUT_MAX >= 0.0f && CHASSIS_ANGULAR_I_SPLIT_MAX > 0.0f, "自转积分限幅须非负且分离阈值须为正");
+_Static_assert(CHASSIS_WHEEL_I_OUT_MAX >= 0.0f && CHASSIS_WHEEL_I_SPLIT_MAX > 0.0f && CHASSIS_WHEEL_OUT_MAX > 0.0f,
+               "轮速环积分与输出限幅配置非法");
+_Static_assert(CHASSIS_FOLLOW_I_OUT_MAX >= 0.0f && CHASSIS_FOLLOW_I_SPLIT_MAX > 0.0f, "跟随积分限幅须非负且分离阈值须为正");
+
+static int8_t sign_dir(float value)
+{
+    return (value > 0.0f) ? 1 : ((value < 0.0f) ? -1 : 0);
+}
 
 static void reset_control(void);
+static chassis_velocity_t measure_velocity(const chassis_feedback_t *feedback);
+static chassis_behavior_t select_free_behavior(const chassis_command_t *command, const chassis_feedback_t *feedback);
 static void update_spin_watchdog(chassis_behavior_t behavior, const chassis_feedback_t *feedback);
 static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_command_t *command,
                            const chassis_feedback_t *feedback, chassis_velocity_t *target);
@@ -67,18 +100,41 @@ bool chassis_init(float period_s)
     spin_stuck_limit = (uint32_t)(CHASSIS_SPIN_STUCK_CONFIRM_S / period_s + 0.5f);
     spin_cooldown_limit = (uint32_t)(CHASSIS_SPIN_REVERSE_COOLDOWN_S / period_s + 0.5f);
     spin_phase_step = TWO_PI * CHASSIS_SPIN_VARIABLE_FREQ_HZ * period_s;
-    pid_calculator_init(&vx_pid, CHASSIS_TRANSLATION_KP, CHASSIS_TRANSLATION_KI, CHASSIS_TRANSLATION_KD);
-    pid_calculator_init(&vy_pid, CHASSIS_TRANSLATION_KP, CHASSIS_TRANSLATION_KI, CHASSIS_TRANSLATION_KD);
-    pid_calculator_init(&wz_pid, CHASSIS_ANGULAR_KP, CHASSIS_ANGULAR_KI, CHASSIS_ANGULAR_KD);
+    auto_hold_confirm_limit = (uint32_t)(CHASSIS_AUTO_HOLD_CONFIRM_S / period_s + 0.5f);
+    if (auto_hold_confirm_limit < 1U)
+    {
+        auto_hold_confirm_limit = 1U;
+    }
+    pid_calculator_init(&vx_pid, CHASSIS_TRANSLATION_KP, CHASSIS_TRANSLATION_KI, CHASSIS_TRANSLATION_KD, period_s);
+    pid_calculator_set_limits(&vx_pid, -CHASSIS_TRANSLATION_I_OUT_MAX, CHASSIS_TRANSLATION_I_OUT_MAX,
+                              -CHASSIS_TRANSLATION_I_SPLIT_MAX, CHASSIS_TRANSLATION_I_SPLIT_MAX,
+                              -FLT_MAX, FLT_MAX);
+    pid_calculator_init(&vy_pid, CHASSIS_TRANSLATION_KP, CHASSIS_TRANSLATION_KI, CHASSIS_TRANSLATION_KD, period_s);
+    pid_calculator_set_limits(&vy_pid, -CHASSIS_TRANSLATION_I_OUT_MAX, CHASSIS_TRANSLATION_I_OUT_MAX,
+                              -CHASSIS_TRANSLATION_I_SPLIT_MAX, CHASSIS_TRANSLATION_I_SPLIT_MAX,
+                              -FLT_MAX, FLT_MAX);
+    pid_calculator_init(&wz_pid, CHASSIS_ANGULAR_KP, CHASSIS_ANGULAR_KI, CHASSIS_ANGULAR_KD, period_s);
+    pid_calculator_set_limits(&wz_pid, -CHASSIS_ANGULAR_I_OUT_MAX, CHASSIS_ANGULAR_I_OUT_MAX,
+                              -CHASSIS_ANGULAR_I_SPLIT_MAX, CHASSIS_ANGULAR_I_SPLIT_MAX,
+                              -FLT_MAX, FLT_MAX);
     for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
     {
-        pid_calculator_init(&wheel_pid[i], CHASSIS_WHEEL_KP, CHASSIS_WHEEL_KI, CHASSIS_WHEEL_KD);
+        pid_calculator_init(&wheel_pid[i], CHASSIS_WHEEL_KP, CHASSIS_WHEEL_KI, CHASSIS_WHEEL_KD, period_s);
+        pid_calculator_set_limits(&wheel_pid[i], -CHASSIS_WHEEL_I_OUT_MAX, CHASSIS_WHEEL_I_OUT_MAX,
+                                  -CHASSIS_WHEEL_I_SPLIT_MAX, CHASSIS_WHEEL_I_SPLIT_MAX,
+                                  -CHASSIS_WHEEL_OUT_MAX, CHASSIS_WHEEL_OUT_MAX);
+        pid_calculator_init(&hold_pid[i], CHASSIS_HOLD_KP, CHASSIS_HOLD_KI, CHASSIS_HOLD_KD, period_s);
+        pid_calculator_set_limits(&hold_pid[i], -CHASSIS_HOLD_I_OUT_MAX, CHASSIS_HOLD_I_OUT_MAX,
+                                  -CHASSIS_HOLD_I_SPLIT_MAX, CHASSIS_HOLD_I_SPLIT_MAX,
+                                  -CHASSIS_HOLD_SPEED_RAD_S, CHASSIS_HOLD_SPEED_RAD_S);
     }
-    pid_calculator_init(&follow_pid, CHASSIS_FOLLOW_KP, CHASSIS_FOLLOW_KI, CHASSIS_FOLLOW_KD);
-    follow_pid.output_min = -CHASSIS_MAX_ANGULAR_RAD_S;
-    follow_pid.output_max = CHASSIS_MAX_ANGULAR_RAD_S;
+    pid_calculator_init(&follow_pid, CHASSIS_FOLLOW_KP, CHASSIS_FOLLOW_KI, CHASSIS_FOLLOW_KD, period_s);
+    pid_calculator_set_limits(&follow_pid, -CHASSIS_FOLLOW_I_OUT_MAX, CHASSIS_FOLLOW_I_OUT_MAX,
+                              -CHASSIS_FOLLOW_I_SPLIT_MAX, CHASSIS_FOLLOW_I_SPLIT_MAX,
+                              -CHASSIS_MAX_ANGULAR_RAD_S, CHASSIS_MAX_ANGULAR_RAD_S);
 
     chassis_power_init(period_s);
+    publish_diag(CHASSIS_STOP, CHASSIS_BEHAVIOR_STOP, false, true);
     reset_control();
     return chassis_port_init();
 }
@@ -123,15 +179,17 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
     {
         cap_send_cycle = 0U;
         chassis_port_supercap(
-            feedback.referee_online ? (uint16_t)feedback.power_limit_w : (uint16_t)CHASSIS_POWER_OFFLINE_LIMIT_W,
+            power_unlimited ? (uint16_t)CHASSIS_SUPPLY_POWER_LIMIT_W
+                : (feedback.referee_online ? (uint16_t)feedback.power_limit_w : (uint16_t)CHASSIS_POWER_OFFLINE_LIMIT_W),
             feedback.referee_online ? (uint16_t)feedback.buffer_energy_j : CHASSIS_SUPERCAP_OFFLINE_BUFFER_J,
             feedback.supercap_online,
-            feedback.supercap_enabled);
+            feedback.supercap_allow);
     }
 
     /* 四轮共同解算整车速度，任一轮离线则全部停机复位。 */
     if (mode == CHASSIS_STOP || !motors_online)
     {
+        publish_diag(mode, CHASSIS_BEHAVIOR_STOP, power_unlimited, true);
         reset_control();
         return chassis_port_send(zero_output);
     }
@@ -140,6 +198,7 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
     if (behavior == CHASSIS_BEHAVIOR_STOP || (behavior == CHASSIS_BEHAVIOR_HOLD && !feedback.position_valid)
         || !isfinite(target.vx) || !isfinite(target.vy) || !isfinite(target.wz))
     {
+        publish_diag(mode, CHASSIS_BEHAVIOR_STOP, power_unlimited, true);
         reset_control();
         return chassis_port_send(zero_output);
     }
@@ -149,18 +208,21 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
     }
     if (behavior == CHASSIS_BEHAVIOR_HOLD && !hold_active)
     {
+        const bool entering_auto_hold = auto_hold_active;
         reset_control();
         for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
         {
             hold_position[i] = feedback.motors[i].position;
         }
         hold_active = true;
+        auto_hold_active = entering_auto_hold;
     }
     const float power_limit_w = chassis_power_limit(power_unlimited, !power_unlimited, &feedback);
 
     if (behavior == CHASSIS_BEHAVIOR_HOLD)
     {
         float wheel_output[CHASSIS_MOTOR_COUNT];
+        bool hold_wheel_clipped[CHASSIS_MOTOR_COUNT] = {false};
         const float friction_torque = CHASSIS_FRICTION_COEFFICIENT * CHASSIS_MASS_KG * CHASSIS_GRAVITY_MPS2
             * CHASSIS_WHEEL_RADIUS_M / 4.0f;
         for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
@@ -175,12 +237,20 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
             {
                 position_error += 536870912;
             }
-            const float speed_reference = float_constrain(CHASSIS_HOLD_KP * (float)position_error
-                * (TWO_PI / (8192.0f * CHASSIS_MOTOR_REDUCTION_RATIO)),
-                -CHASSIS_HOLD_SPEED_RAD_S, CHASSIS_HOLD_SPEED_RAD_S);
-            wheel_output[i] = float_constrain(pid_calculator_update(&wheel_pid[i],
-                speed_reference - feedback.motors[i].speed_rad_s), -friction_torque, friction_torque)
-                * CHASSIS_MOTOR_RAW_PER_NM;
+            const float position_fdb_rad = -(float)position_error
+                * (TWO_PI / (8192.0f * CHASSIS_MOTOR_REDUCTION_RATIO));
+            const float speed_reference = pid_calculator_calculate_rate(&hold_pid[i], 0.0f, position_fdb_rad,
+                feedback.motors[i].speed_rad_s);
+            const float raw_torque = pid_calculator_calculate(&wheel_pid[i], speed_reference,
+                feedback.motors[i].speed_rad_s);
+            const float clamped_torque = float_constrain(raw_torque, -friction_torque, friction_torque);
+            hold_wheel_clipped[i] = fabsf(clamped_torque) + 1e-4f < fabsf(raw_torque);
+            wheel_output[i] = clamped_torque * CHASSIS_MOTOR_RAW_PER_NM;
+        }
+        float pre_limit_output[CHASSIS_MOTOR_COUNT];
+        for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
+        {
+            pre_limit_output[i] = wheel_output[i];
         }
         chassis_power_protect(wheel_output, &feedback);
 
@@ -206,6 +276,15 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
                 wheel_output[i] *= scale;
             }
         }
+        for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
+        {
+            const bool ext_sat = hold_wheel_clipped[i]
+                || (fabsf(wheel_output[i]) >= CHASSIS_MOTOR_OUTPUT_LIMIT)
+                || (fabsf(wheel_output[i]) + 1e-3f < fabsf(pre_limit_output[i]));
+            pid_calculator_set_ext_sat(&wheel_pid[i], ext_sat ? sign_dir(wheel_pid[i].output) : 0);
+            pid_calculator_set_ext_sat(&hold_pid[i], ext_sat ? sign_dir(hold_pid[i].output) : 0);
+        }
+        publish_diag(mode, CHASSIS_BEHAVIOR_HOLD, power_unlimited, false);
         if (!chassis_port_send(wheel_output))
         {
             reset_control();
@@ -214,19 +293,18 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
         return true;
     }
 
-    const float measured_vx = (-feedback.motors[0].speed_rad_s - feedback.motors[1].speed_rad_s
-        + feedback.motors[2].speed_rad_s + feedback.motors[3].speed_rad_s) * VELOCITY_SCALE;
-    const float measured_vy = (feedback.motors[0].speed_rad_s - feedback.motors[1].speed_rad_s
-        - feedback.motors[2].speed_rad_s + feedback.motors[3].speed_rad_s) * VELOCITY_SCALE;
-    const float measured_wz = (feedback.motors[0].speed_rad_s + feedback.motors[1].speed_rad_s
-        + feedback.motors[2].speed_rad_s + feedback.motors[3].speed_rad_s)
-        / SPIN_LEVER * VELOCITY_SCALE;
+    const chassis_velocity_t measured = measure_velocity(&feedback);
+    const float measured_vx = measured.vx;
+    const float measured_vy = measured.vy;
+    const float measured_wz = measured.wz;
 
-    const float torque_x = VELOCITY_SCALE * CHASSIS_MASS_KG * pid_calculator_update(&vx_pid, target.vx - measured_vx);
-    const float torque_y = VELOCITY_SCALE * CHASSIS_MASS_KG * pid_calculator_update(&vy_pid, target.vy - measured_vy);
+    const float torque_x = VELOCITY_SCALE * CHASSIS_MASS_KG
+        * pid_calculator_calculate(&vx_pid, target.vx, measured_vx);
+    const float torque_y = VELOCITY_SCALE * CHASSIS_MASS_KG
+        * pid_calculator_calculate(&vy_pid, target.vy, measured_vy);
     const float translation_torque = hypotf(torque_x, torque_y);
     const float spin_torque = VELOCITY_SCALE * (CHASSIS_INERTIA_KGM2 / SPIN_LEVER)
-        * pid_calculator_update(&wz_pid, target.wz - measured_wz);
+        * pid_calculator_calculate(&wz_pid, target.wz, measured_wz);
     const float spin_sign = spin_torque > 0.0f ? 1.0f : -1.0f;
     const float lf_ratio = translation_torque > 0.0f ? (-torque_x + torque_y) / translation_torque : -1.0f;
     const float lb_ratio = translation_torque > 0.0f ? (-torque_x - torque_y) / translation_torque : -1.0f;
@@ -240,8 +318,8 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
         const float speed_rad_s = feedback.motors[i].speed_rad_s;
         const float speed_reference = wheel_sign_x[i] * measured_vx + wheel_sign_y[i] * measured_vy
             + SPIN_LEVER * measured_wz;
-        wheel_torque[i] = pid_calculator_update(&wheel_pid[i],
-            speed_reference * (-1.0f / (SQRT2 * CHASSIS_WHEEL_RADIUS_M)) - speed_rad_s);
+        const float wheel_speed_ref = speed_reference * (-1.0f / (SQRT2 * CHASSIS_WHEEL_RADIUS_M));
+        wheel_torque[i] = pid_calculator_calculate(&wheel_pid[i], wheel_speed_ref, speed_rad_s);
         torque_square_sum += wheel_torque[i] * wheel_torque[i];
         speed_square_sum += speed_rad_s * speed_rad_s;
         mechanical_power_w += wheel_torque[i] * speed_rad_s;
@@ -262,11 +340,18 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
            + feedback.motors[0].speed_rad_s + feedback.motors[1].speed_rad_s
            + feedback.motors[2].speed_rad_s + feedback.motors[3].speed_rad_s);
     power_coeffs[5] = CHASSIS_POWER_K1 * torque_square_sum + mechanical_power_w
-        + CHASSIS_POWER_K2 * speed_square_sum - CHASSIS_POWER_NO_LOAD_W - power_limit_w;
+        + CHASSIS_POWER_K2 * speed_square_sum + CHASSIS_POWER_NO_LOAD_W - power_limit_w;
     const qcp_point_t solved = qcp_solve((qcp_point_t){1.0f, 1.0f}, translation_torque, fabsf(spin_torque),
                                          friction_torque / fmaxf(fabsf(lf_ratio), fabsf(lb_ratio)),
                                          friction_torque, power_coeffs, &qcp_workspace);
     const float solved_spin_torque = solved.y * spin_sign;
+
+    /* 将 QCP 摩擦/功率裁剪状态反馈给整车速度环，实现外部条件积分抗饱和。 */
+    const bool trans_sat = (translation_torque > 0.0f) && (solved.x + 1e-4f < translation_torque);
+    const bool spin_sat = (fabsf(spin_torque) > 0.0f) && (solved.y + 1e-4f < fabsf(spin_torque));
+    pid_calculator_set_ext_sat(&vx_pid, trans_sat ? sign_dir(vx_pid.output) : 0);
+    pid_calculator_set_ext_sat(&vy_pid, trans_sat ? sign_dir(vy_pid.output) : 0);
+    pid_calculator_set_ext_sat(&wz_pid, spin_sat ? sign_dir(wz_pid.output) : 0);
 
     float wheel_output[CHASSIS_MOTOR_COUNT] = {
         (lf_ratio * solved.x + solved_spin_torque + wheel_torque[0]) * CHASSIS_MOTOR_RAW_PER_NM,
@@ -274,18 +359,43 @@ bool chassis_update(const chassis_command_t *command, uint32_t tick)
         (-lf_ratio * solved.x + solved_spin_torque + wheel_torque[2]) * CHASSIS_MOTOR_RAW_PER_NM,
         (-lb_ratio * solved.x + solved_spin_torque + wheel_torque[3]) * CHASSIS_MOTOR_RAW_PER_NM,
     };
+    float pre_protect_output[CHASSIS_MOTOR_COUNT];
+    for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
+    {
+        pre_protect_output[i] = wheel_output[i];
+    }
 
     if (power_unlimited)
     {
         chassis_power_protect(wheel_output, &feedback);
     }
+    for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
+    {
+        const bool wheel_sat = (fabsf(wheel_output[i]) >= CHASSIS_MOTOR_OUTPUT_LIMIT)
+            || (fabsf(wheel_output[i]) + 1e-3f < fabsf(pre_protect_output[i]));
+        pid_calculator_set_ext_sat(&wheel_pid[i], wheel_sat ? sign_dir(pre_protect_output[i]) : 0);
+    }
 
+    publish_diag(mode, behavior, power_unlimited, false);
     if (!chassis_port_send(wheel_output))
     {
         reset_control();
         return false;
     }
     return true;
+}
+
+void chassis_get_diag(chassis_diag_t *out)
+{
+    if (out == NULL)
+    {
+        return;
+    }
+    const uint32_t packed = diag_packed;
+    out->mode = (chassis_mode_t)(packed & 0xFFU);
+    out->behavior = (chassis_behavior_t)((packed >> 8U) & 0xFFU);
+    out->power_unlimited = (packed & (1UL << 16U)) != 0UL;
+    out->zero_cmd_path = (packed & (1UL << 17U)) != 0UL;
 }
 
 static void reset_control(void)
@@ -297,11 +407,62 @@ static void reset_control(void)
     for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
     {
         pid_calculator_reset(&wheel_pid[i]);
+        pid_calculator_reset(&hold_pid[i]);
     }
     spin_stuck_cycles = 0U;
     spin_cooldown_cycles = 0U;
     hold_active = false;
+    auto_hold_cycles = 0U;
+    auto_hold_active = false;
     chassis_power_reset();
+}
+
+static chassis_velocity_t measure_velocity(const chassis_feedback_t *feedback)
+{
+    return (chassis_velocity_t){
+        .vx = (-feedback->motors[0].speed_rad_s - feedback->motors[1].speed_rad_s
+            + feedback->motors[2].speed_rad_s + feedback->motors[3].speed_rad_s) * VELOCITY_SCALE,
+        .vy = (feedback->motors[0].speed_rad_s - feedback->motors[1].speed_rad_s
+            - feedback->motors[2].speed_rad_s + feedback->motors[3].speed_rad_s) * VELOCITY_SCALE,
+        .wz = (feedback->motors[0].speed_rad_s + feedback->motors[1].speed_rad_s
+            + feedback->motors[2].speed_rad_s + feedback->motors[3].speed_rad_s)
+            / SPIN_LEVER * VELOCITY_SCALE,
+    };
+}
+
+static chassis_behavior_t select_free_behavior(const chassis_command_t *command, const chassis_feedback_t *feedback)
+{
+    if (CHASSIS_AUTO_HOLD_ENABLE == 0 || command->remote_lost || !feedback->position_valid
+        || command->stick_x != 0.0f || command->stick_y != 0.0f || command->stick_wz != 0.0f)
+    {
+        auto_hold_cycles = 0U;
+        auto_hold_active = false;
+        return CHASSIS_BEHAVIOR_DIRECT;
+    }
+
+    /* 已切入自动驻车后保持滞回锁轮，仅在摇杆非零、离开自由模式或位置无效时立即退出。 */
+    if (auto_hold_active)
+    {
+        return CHASSIS_BEHAVIOR_HOLD;
+    }
+
+    const chassis_velocity_t measured = measure_velocity(feedback);
+    const bool low_speed = (fabsf(measured.vx) < CHASSIS_AUTO_HOLD_VX_MPS)
+        && (fabsf(measured.vy) < CHASSIS_AUTO_HOLD_VY_MPS)
+        && (fabsf(measured.wz) < CHASSIS_AUTO_HOLD_WZ_RAD_S);
+    if (!low_speed)
+    {
+        auto_hold_cycles = 0U;
+        return CHASSIS_BEHAVIOR_DIRECT;
+    }
+
+    if (++auto_hold_cycles >= auto_hold_confirm_limit)
+    {
+        auto_hold_cycles = auto_hold_confirm_limit;
+        auto_hold_active = true;
+        return CHASSIS_BEHAVIOR_HOLD;
+    }
+    return CHASSIS_BEHAVIOR_DIRECT;
 }
 
 static void update_spin_watchdog(chassis_behavior_t behavior, const chassis_feedback_t *feedback)
@@ -352,6 +513,12 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
     chassis_behavior_t behavior;
     chassis_request_t request;
 
+    if (mode != CHASSIS_FREE_UNLIMITED)
+    {
+        auto_hold_cycles = 0U;
+        auto_hold_active = false;
+    }
+
     switch (mode)
     {
     case CHASSIS_FREE:
@@ -390,7 +557,7 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
         break;
 
     case CHASSIS_FREE_UNLIMITED:
-        behavior = CHASSIS_BEHAVIOR_DIRECT;
+        behavior = select_free_behavior(command, feedback);
         request.vx = command->stick_x * CHASSIS_MAX_TRANSLATION_MPS;
         request.vy = command->stick_y * CHASSIS_MAX_TRANSLATION_MPS;
         request.wz = command->stick_wz * CHASSIS_MAX_ANGULAR_RAD_S;
@@ -425,13 +592,15 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
 
     if (mode != CHASSIS_STOP && command->remote_lost)
     {
+        auto_hold_cycles = 0U;
+        auto_hold_active = false;
         behavior = CHASSIS_BEHAVIOR_HOLD;
     }
 
-    /* 依赖世界系的行为在航向无效或全自动未对齐时降级停止。 */
+    /* 依赖世界系的行为：全自动仅要求世界航向新鲜对齐（不因本地 IMU 异常拉停），遥控等模式仍要求本地 IMU 有效。 */
+    const bool heading_ready = (mode == CHASSIS_AUTO) ? feedback->heading_aligned : feedback->imu_valid;
     if (behavior != CHASSIS_BEHAVIOR_STOP && behavior != CHASSIS_BEHAVIOR_HOLD && behavior != CHASSIS_BEHAVIOR_DIRECT
-        && behavior != CHASSIS_BEHAVIOR_GIMBAL_FOLLOW
-        && (!feedback->imu_valid || (mode == CHASSIS_AUTO && !feedback->heading_aligned)))
+        && behavior != CHASSIS_BEHAVIOR_GIMBAL_FOLLOW && !heading_ready)
     {
         behavior = CHASSIS_BEHAVIOR_STOP;
     }
@@ -513,7 +682,8 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
         const float sin_yaw = sinf(feedback->chassis_yaw);
         target->vx = cos_yaw * request.vx + sin_yaw * request.vy;
         target->vy = -sin_yaw * request.vx + cos_yaw * request.vy;
-        target->wz = pid_calculator_update(&follow_pid, remainderf(request.target_yaw - feedback->chassis_yaw, TWO_PI));
+        target->wz = pid_calculator_update_error(&follow_pid, request.target_yaw, feedback->chassis_yaw,
+            remainderf(request.target_yaw - feedback->chassis_yaw, TWO_PI));
         break;
     }
 
@@ -539,7 +709,8 @@ static chassis_behavior_t resolve_target(chassis_mode_t mode, const chassis_comm
         /* 云台角相对底盘定义，旋转方向与世界系相反。 */
         target->vx = cos_yaw * request.vx - sin_yaw * request.vy;
         target->vy = sin_yaw * request.vx + cos_yaw * request.vy;
-        target->wz = pid_calculator_update(&follow_pid, yaw_error);
+        target->wz = pid_calculator_update_error(&follow_pid, -feedback->gimbal_yaw_offset,
+            feedback->gimbal_yaw_angle, yaw_error);
         break;
     }
 

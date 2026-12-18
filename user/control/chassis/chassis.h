@@ -43,8 +43,18 @@ typedef struct
     chassis_behavior_t nav_behavior; /* 上位机子行为 */
 } chassis_command_t;
 
+typedef struct
+{
+    chassis_mode_t mode;
+    chassis_behavior_t behavior;
+    bool power_unlimited;
+    bool zero_cmd_path;
+} chassis_diag_t;
+
 /* 完整模式、行为、坐标系与控制链路说明见 chassis.md。 */
 bool chassis_init(float period_s);
 bool chassis_update(const chassis_command_t *command, uint32_t tick);
+/* 只读运行态快照，单字原子发布，供调试观测与独立标定任务读取。 */
+void chassis_get_diag(chassis_diag_t *out);
 
 #endif

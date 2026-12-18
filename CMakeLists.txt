@@ -33,22 +33,30 @@ enable_language(C ASM)
 
 # Create an executable object type
 add_executable(${CMAKE_PROJECT_NAME}
-        user/module/bmi088/BMI088driver.c
-        user/module/bmi088/BMI088driver.h
-        user/module/bmi088/BMI088Middleware.c
-        user/module/bmi088/BMI088Middleware.h
-        user/module/bmi088/BMI088reg.h
+        user/module/bmi088/bmi088_driver.c
+        user/module/bmi088/bmi088_driver.h
+        user/module/bmi088/bmi088_middleware.c
+        user/module/bmi088/bmi088_middleware.h
+        user/module/bmi088/bmi088_reg.h
         user/algorithm/vqf/vqf.c
         user/algorithm/vqf/vqf.h
-        user/algorithm/calibration/calibration.c
-        user/algorithm/calibration/calibration.h
-        user/algorithm/calibration/calibration_session.c
-        user/algorithm/calibration/calibration_session.h
-        user/algorithm/calibration/bias_config.h
+        user/control/imu/bias_config.h
+        user/calib/calib_config.h
+        user/calib/imu_calib/imu_calib_config.h
+        user/calib/imu_calib/calibration.c
+        user/calib/imu_calib/calibration.h
+        user/calib/imu_calib/calibration_session.c
+        user/calib/imu_calib/calibration_session.h
+        user/calib/imu_calib/calib_task.c
+        user/calib/imu_calib/calib_task.h
+        user/calib/imu_thermal/imu_thermal_id.c
+        user/calib/imu_thermal/imu_thermal_id.h
+        user/calib/imu_thermal/thermal_id_task.c
+        user/calib/imu_thermal/thermal_id_task.h
         user/algorithm/pid/pid.c
         user/algorithm/pid/pid.h
-        user/task/ins_task/calib_task.c
-        user/task/ins_task/calib_task.h
+        user/control/imu/ins_drdy.c
+        user/control/imu/ins_drdy.h
         user/task/ins_task/ins_task.c
         user/module/remote/remote.c
         user/module/remote/remote.h
@@ -71,8 +79,6 @@ add_executable(${CMAKE_PROJECT_NAME}
         user/module/buzzer/buzzer.h
         user/module/led/board_led.c
         user/module/led/board_led.h
-        user/test/motor_test_task.c
-        user/test/motor_test_task.h
         user/control/can/user_can.c
         user/control/can/user_can.h
         user/task/chassis_task/chassis_task.c
@@ -99,6 +105,10 @@ add_executable(${CMAKE_PROJECT_NAME}
         user/control/chassis/chassis_power.c
         user/control/chassis/chassis_power.h
         user/control/chassis/chassis_power_config.h
+        user/calib/power_id/chassis_power_id.c
+        user/calib/power_id/chassis_power_id.h
+        user/calib/power_id/power_id_task.c
+        user/calib/power_id/power_id_task.h
         user/control/heading/world_heading.c
         user/control/heading/world_heading.h
         user/control/heading/world_heading_config.h
@@ -123,18 +133,39 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined library search paths
 )
 
+# Locate official ARM CMSIS-DSP (prefer project-local copy, fall back to STM32Cube FW_F4 repository)
+if(NOT DEFINED CMSIS_DSP_DIR)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/Middlewares/Third_Party/CMSIS-DSP/Include/arm_math.h")
+        set(CMSIS_DSP_DIR "${CMAKE_SOURCE_DIR}/Middlewares/Third_Party/CMSIS-DSP")
+    elseif(EXISTS "$ENV{HOME}/STM32Cube/Repository/STM32Cube_FW_F4_V1.28.3/Drivers/CMSIS/DSP/Include/arm_math.h")
+        set(CMSIS_DSP_DIR "$ENV{HOME}/STM32Cube/Repository/STM32Cube_FW_F4_V1.28.3/Drivers/CMSIS/DSP")
+    else()
+        message(FATAL_ERROR "CMSIS-DSP not found. Copy STM32Cube_FW_F4/Drivers/CMSIS/DSP to Middlewares/Third_Party/CMSIS-DSP or pass -DCMSIS_DSP_DIR=...")
+    endif()
+endif()
+
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-        ${CMAKE_SOURCE_DIR}/user/module/bmi088/BMI088driver.c
-        ${CMAKE_SOURCE_DIR}/user/module/bmi088/BMI088Middleware.c
+        ${CMAKE_SOURCE_DIR}/user/module/bmi088/bmi088_driver.c
+        ${CMAKE_SOURCE_DIR}/user/module/bmi088/bmi088_middleware.c
         ${CMAKE_SOURCE_DIR}/user/algorithm/vqf/vqf.c
-        ${CMAKE_SOURCE_DIR}/user/algorithm/calibration/calibration.c
-        ${CMAKE_SOURCE_DIR}/user/algorithm/calibration/calibration_session.c
+        ${CMAKE_SOURCE_DIR}/user/calib/imu_calib/calibration.c
+        ${CMAKE_SOURCE_DIR}/user/calib/imu_calib/calibration_session.c
         ${CMAKE_SOURCE_DIR}/user/algorithm/pid/pid.c
-        ${CMAKE_SOURCE_DIR}/user/task/ins_task/calib_task.c
+        ${CMAKE_SOURCE_DIR}/user/calib/imu_calib/calib_task.c
         ${CMAKE_SOURCE_DIR}/user/module/remote/remote.c
         ${CMAKE_SOURCE_DIR}/user/control/uart/user_uart.c
         ${CMAKE_SOURCE_DIR}/user/module/dwt/user_dwt.c
+        ${CMSIS_DSP_DIR}/Source/FilteringFunctions/arm_biquad_cascade_df2T_f64.c
+        ${CMSIS_DSP_DIR}/Source/FastMathFunctions/arm_atan2_f32.c
+        ${CMSIS_DSP_DIR}/Source/QuaternionMathFunctions/arm_quaternion_product_single_f32.c
+        ${CMSIS_DSP_DIR}/Source/QuaternionMathFunctions/arm_quaternion_normalize_f32.c
+        ${CMSIS_DSP_DIR}/Source/MatrixFunctions/arm_mat_init_f32.c
+        ${CMSIS_DSP_DIR}/Source/MatrixFunctions/arm_mat_mult_f32.c
+        ${CMSIS_DSP_DIR}/Source/MatrixFunctions/arm_mat_trans_f32.c
+        ${CMSIS_DSP_DIR}/Source/BasicMathFunctions/arm_dot_prod_f32.c
+        ${CMSIS_DSP_DIR}/Source/BasicMathFunctions/arm_abs_f32.c
+        ${CMSIS_DSP_DIR}/Source/BasicMathFunctions/arm_scale_f32.c
     # Add user sources here
 )
 
@@ -143,7 +174,9 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         ${CMAKE_SOURCE_DIR}/user
         ${CMAKE_SOURCE_DIR}/user/control/commun
         ${CMAKE_SOURCE_DIR}/user/task/commun_task
-        ${CMAKE_SOURCE_DIR}/user/algorithm/calibration
+        ${CMAKE_SOURCE_DIR}/user/calib
+        ${CMAKE_SOURCE_DIR}/user/calib/imu_calib
+        ${CMAKE_SOURCE_DIR}/user/calib/imu_thermal
         ${CMAKE_SOURCE_DIR}/user/algorithm/pid
         ${CMAKE_SOURCE_DIR}/user/algorithm/vqf
         ${CMAKE_SOURCE_DIR}/user/module/bmi088
@@ -165,19 +198,24 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
         ${CMAKE_SOURCE_DIR}/user/task/test
         ${CMAKE_SOURCE_DIR}/user/test
         ${CMAKE_SOURCE_DIR}/user/control/chassis
+        ${CMAKE_SOURCE_DIR}/user/calib/power_id
         ${CMAKE_SOURCE_DIR}/user/control/heading
         ${CMAKE_SOURCE_DIR}/user/control/heater
+        ${CMAKE_SOURCE_DIR}/user/control/imu
         ${CMAKE_SOURCE_DIR}/user/algorithm/ramp
         ${CMAKE_SOURCE_DIR}/user/algorithm/rls
         ${CMAKE_SOURCE_DIR}/user/algorithm/qcp
         ${CMAKE_SOURCE_DIR}/user/algorithm/angle
         ${CMAKE_SOURCE_DIR}/user/module/judge
         ${CMAKE_SOURCE_DIR}/user/module/supercapacitor
+        ${CMSIS_DSP_DIR}/Include
+        ${CMSIS_DSP_DIR}/PrivateInclude
     # Add user defined include paths
 )
 
 # Add project symbols (macros)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
+        ARM_MATH_CM4
     # Add user defined symbols
 )
 

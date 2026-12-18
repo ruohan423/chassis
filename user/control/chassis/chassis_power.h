@@ -7,7 +7,7 @@
 #include "chassis_port_config.h"
 #include "chassis_port.h"
 
-/* 功率预算与硬件保护，策略详见 supercap_power.md。 */
+/* 功率预算与硬件保护，策略详见 docs/chassis/supercap_power.md。 */
 void chassis_power_init(float period_s);
 void chassis_power_reset(void);
 float chassis_power_limit(bool power_unlimited, bool boost, const chassis_feedback_t *feedback);

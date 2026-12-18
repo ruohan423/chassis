@@ -57,7 +57,7 @@ mode + command + feedback
 |---|---|---|---|
 | 底盘系 | 固连车体，随底盘实时朝向转动 | 无旋转 | `DIRECT`（遥控自由控制） |
 | 底盘世界系 | 姿态解算启动时刻的车体系（上电 yaw 为 0） | 本地 IMU 实时 yaw `ψ_IB` | 遥控器小陀螺 |
-| 导航世界系 | 融合底盘 IMU、云台相对角与雷达观测的 W 系 | `world_heading` 融合航向 `ψ_WB` | `CHASSIS_AUTO`（导航全自动） |
+| 导航世界系 | 由雷达观测与云台相对角直接合成的 W 系（不融合底盘 IMU） | `world_heading` 合成航向 `ψ_WB` | `CHASSIS_AUTO`（导航全自动） |
 | 云台系 | x 为云台正前方、y 向左 | 云台相对底盘 yaw 角 `gimbal_yaw_angle`（0～2π） | `GIMBAL_FOLLOW`（跟随云台） |
 
 `chassis_port_feedback(tick, mode == CHASSIS_AUTO && command->nav_online, &feedback)` 自动把对应基准写入 `feedback.chassis_yaw`（单位 rad，范围 `[-π, π)`）：
@@ -82,10 +82,10 @@ mode + command + feedback
 | 模式 | 拨杆 | 功率约束 | 映射行为 | 请求来源 | 平移坐标系 |
 |---|---|---|---|---|---|
 | `CHASSIS_STOP` | `s2=2` | 停机复位 | 提前退出，`reset_control`，四轮零电流指令 | — | — |
-| `CHASSIS_FREE` | `s2=3, s1=1` | 限功率 | `DIRECT` | 摇杆 ch3/ch2/ch1 | 底盘系 |
+| `CHASSIS_FREE` | `s2=3, s1=1` | 限功率 | `DIRECT` / 自动驻车 `HOLD` | 摇杆 ch3/ch2/ch1 | 底盘系 |
 | `CHASSIS_AUTO` | `s2=3, s1=2` | 限功率 | 在线取 `nav_behavior`，离线 `STOP` | 上位机 `0x1002` | 导航世界系（`ψ_WB`） |
 | `CHASSIS_SPIN` | `s2=3, s1=3` | 限功率 | `SPIN_FAST` | 摇杆 ch3/ch2 | 底盘世界系（`ψ_IB`） |
-| `CHASSIS_FREE_UNLIMITED` | `s2=1, s1=1` | 不限功率（仅硬件保护） | `DIRECT` | 摇杆 ch3/ch2/ch1 | 底盘系 |
+| `CHASSIS_FREE_UNLIMITED` | `s2=1, s1=1` | 不限功率（仅硬件保护） | `DIRECT` / 自动驻车 `HOLD` | 摇杆 ch3/ch2/ch1 | 底盘系 |
 | `CHASSIS_FOLLOW_UNLIMITED` | `s2=1, s1=2` | 不限功率（仅硬件保护） | `SPIN_VARIABLE` | 摇杆 ch3/ch2 | 底盘世界系（`ψ_IB`） |
 | `CHASSIS_SPIN_UNLIMITED` | `s2=1, s1=3` | 不限功率（仅硬件保护） | `SPIN_FAST` | 摇杆 ch3/ch2 | 底盘世界系（`ψ_IB`） |
 
@@ -107,7 +107,8 @@ mode + command + feedback
 
 - 只有四轮反馈均在线且编码器单圈值在 0～8191 内才进入 `HOLD`；第一次记录四轮位置，连续驻车不刷新目标。单圈值非法只使驻车回退零输出，不改变原正常运动反馈解码流程。不依赖 IMU、导航或云台在线。
 - 位置来自已有 `RM3508_TypeDef.Angle`，在原电机反馈临界区中与轮速、在线状态一起采样；没有新增原始反馈副本。位置按安装方向归一化，单位为转子编码器计数，每转 8192。
-- 差值按 `int16_t r` 的 `2^29` 计数周期处理累计圈数回绕，再除以减速比换算轮侧角度。`CHASSIS_HOLD_KP` 生成轮侧目标角速度，限幅到 `CHASSIS_HOLD_SPEED_RAD_S`，由原 `wheel_pid` 输出轮侧力矩；驻车期间不运行整车速度环和小陀螺控制。
+- 差值按 `int16_t r` 的 `2^29` 计数周期处理累计圈数回绕，再除以减速比换算轮侧角度。`hold_pid` 通过 `pid_calculator_calculate_rate` 以实测轮速 `speed_rad_s` 做阻尼 D 项生成轮侧目标角速度（限幅到 `CHASSIS_HOLD_SPEED_RAD_S`），再由 `wheel_pid` 输出轮侧力矩；驻车期间不运行整车速度环和小陀螺控制。
+- **自由模式自动驻车**（`CHASSIS_AUTO_HOLD_ENABLE` 控制，统一在 `resolve_target` 内仅对不限功率直控 `CHASSIS_FREE_UNLIMITED` 生效，限制功率直控 `CHASSIS_FREE`、`CHASSIS_AUTO` 与小陀螺模式均不自动驻车）：当摇杆归零且实测车速满足 `|vx| < CHASSIS_AUTO_HOLD_VX_MPS`、`|vy| < CHASSIS_AUTO_HOLD_VY_MPS`、`|wz| < CHASSIS_AUTO_HOLD_WZ_RAD_S` 且编码器单圈有效持续 `CHASSIS_AUTO_HOLD_CONFIRM_S` 后切入 `HOLD`；进入后滞回锁轮不受外力推车速度扰动退出，一旦摇杆给出非零指令或切回 `CHASSIS_FREE` 当拍无延迟切回 `DIRECT`。其他非 `STOP` 模式仍保留遥控失联（`remote_lost`）覆盖为 `HOLD` 的保护。
 - 单轮力矩先受摩擦上限约束，再沿用电流/温度保护；四轮按照 `P(s)=k1·Στ²·s²+Σ(τ·ω)·s+k2·Σω²+P_no_load` 统一缩放，满足本周期功率预算。没有可行缩放解时提交零输出；已经超过预算的转速损耗本身不能靠电流指令消除。
 - 退出驻车、进入 STOP、任一轮反馈失效或编码器单圈值非法、初始化或发送失败均使锁定目标失效并清 PID；重新进入时按当前有效反馈重新锁定，不追赶故障前旧位置。
 - Remote_Task 在普通失联时只置 `remote_lost`、清遥控输入，不改 `actChassis`。Chassis_Task 在已有调度锁内同摇杆一起取失联快照，由控制层覆盖为 `CHASSIS_BEHAVIOR_HOLD`；功率策略仍取原拨杆模式，电流、温度及供电保护不变。收到有效帧清失联状态并恢复原模式行为；首帧前不置失联。`s2=2` 仍为原 `CHASSIS_STOP` 急停及锁存复位流程，优先于 HOLD，急停后失联不会重新使能。
@@ -140,9 +141,9 @@ mode + command + feedback
 ### 电容指令转发
 
 按 `CHASSIS_SUPERCAP_SEND_PERIOD_MS` 换算的控制周期数分频调用 `chassis_port_supercap()`：
-- 裁判在线时转发 `power_limit_w` 与 `buffer_energy_j`；
-- 裁判离线时上限按 `CHASSIS_POWER_OFFLINE_LIMIT_W`、缓冲能量按协议60 J的50%即 `CHASSIS_SUPERCAP_OFFLINE_BUFFER_J=30` 转发；裁判恢复后立即优先使用真实值；
-- `enable_dcdc` 由 `feedback.supercap_enabled`（电容在线且无错）决定，不依赖裁判。
+- 不限功率模式（`s2=1`：`CHASSIS_FREE_UNLIMITED`、`CHASSIS_FOLLOW_UNLIMITED`、`CHASSIS_SPIN_UNLIMITED`）下，无论裁判是否在线，发给电容的功率上限一律按 `CHASSIS_SUPPLY_POWER_LIMIT_W`（`480 W`）转发，保持 `enable_dcdc` 允许电容充电；
+- 其余模式（功率控制与停止）：裁判在线时转发 `power_limit_w` 与 `buffer_energy_j`；裁判离线时上限按 `CHASSIS_POWER_OFFLINE_LIMIT_W`、缓冲能量按协议 60 J 的 50% 即 `CHASSIS_SUPERCAP_OFFLINE_BUFFER_J=30` 转发；裁判恢复后立即优先使用真实值；
+- `enable_dcdc` 由 `feedback.supercap_allow`（电容在线且板端错误等级为 0）决定，不依赖裁判；功率 boost 另要求 `feedback.supercap_enabled`（板端反馈 AB 输出已开启）。
 
 ### 停机与复位（`reset_control`）
 
@@ -194,9 +195,9 @@ mode + command + feedback
 
 - 整车机械、限幅、小陀螺与 PID 参数：`chassis_config.h`
 - 电机轮序、方向与电流换算：`chassis_port_config.h`、`chassis_port.h`
-- 功率模型、虚拟缓冲与超电策略：`chassis_power_config.h`、`chassis_power.h`、[supercap_power.md](supercap_power.md)
+- 功率模型、虚拟缓冲与超电策略：`chassis_power_config.h`、`chassis_power.h`、[supercap_power.md](../../../docs/chassis/supercap_power.md)
 - 上位机 `0x1002` 控制帧协议：[UART_COMMUN_USAGE.md](../commun/UART_COMMUN_USAGE.md)、[COMMUN_PROTOCOL.md](../commun/COMMUN_PROTOCOL.md)
-- 导航世界系 `W` 对齐方案：根目录 `world_heading_chassis.md`
+- 融合系统世界航向（`W` 系）方案：[imu_fusion_heading_plan.md](../heading/imu_fusion_heading_plan.md)；本地 IMU 方案：[local_imu_solution.md](../imu/local_imu_solution.md)
 
 ## 7. 上车前待确认与未接线项
 

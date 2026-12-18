@@ -47,6 +47,9 @@ static const float motor_directions[CHASSIS_MOTOR_COUNT] = {
     CHASSIS_LF_MOTOR_DIRECTION, CHASSIS_LB_MOTOR_DIRECTION, CHASSIS_RB_MOTOR_DIRECTION, CHASSIS_RF_MOTOR_DIRECTION,
 };
 static motor_state_t motor_state[CHASSIS_MOTOR_COUNT];
+static float last_send_output[CHASSIS_MOTOR_COUNT];
+static uint32_t last_send_tick;
+static uint32_t send_seq;
 static bool supercap_enable_sent;
 static user_can_tx_t supercap_enable_tx;
 static bool supercap_offline_timed;
@@ -72,7 +75,10 @@ bool chassis_port_send(const float output[CHASSIS_MOTOR_COUNT])
     {
         online[i] = motor_state[i].has_feedback
             && now_tick - motor_state[i].feedback_tick <= CHASSIS_MOTOR_FEEDBACK_TIMEOUT_MS;
+        last_send_output[i] = output[i];
     }
+    last_send_tick = now_tick;
+    send_seq++;
     taskEXIT_CRITICAL();
 
     for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
@@ -105,13 +111,21 @@ void chassis_port_supercap(uint16_t power_limit_w, uint16_t buffer_energy_j,
             (void)user_can_abort(&hcan2, &supercap_enable_tx);
         }
         user_can_poll(&hcan2, &supercap_enable_tx);
+        supercap_enable_sent = supercap_enable_sent || supercap_enable_tx.state == USER_CAN_TX_COMPLETE;
         if (!supercap_offline_timed)
         {
             supercap_offline_tick = now_tick;
             supercap_offline_timed = true;
         }
-        /* 仅在探测窗口内发帧，之后停发避免无节点时总线报错。 */
-        if (now_tick - supercap_offline_tick < SUPERCAP_PROBE_MS)
+        /* 仅在探测窗口内或近期收到 0x051 时发新版请求，避免无节点时总线反复报错。 */
+        bool send_probe = now_tick - supercap_offline_tick < SUPERCAP_PROBE_MS;
+        if (!send_probe)
+        {
+            supercap_data_t supercap;
+            supercap_get_data(&supercap);
+            send_probe = supercap.legacy_seen;
+        }
+        if (send_probe)
         {
             supercap_build_cmd(frame, power_limit_w, buffer_energy_j, SUPERCAP_NEW_FEEDBACK, 0U);
             (void)user_can_send(&hcan2, SUPER_CAPACITOR_TX_ID, frame, SUPER_CAPACITOR_COMMAND_LENGTH);
@@ -170,13 +184,14 @@ void chassis_port_feedback(uint32_t tick, bool use_world_heading, chassis_feedba
     feedback->power_limit_w = (float)judge_data.robot_status.chassis_power_limit;
     feedback->buffer_energy_j = (float)judge_data.power_heat.buffer_energy;
     feedback->supercap_online = supercap.online;
-    feedback->supercap_enabled = supercap.online && !supercap.error;
+    feedback->supercap_allow = supercap.online && !supercap.error;
+    feedback->supercap_enabled = feedback->supercap_allow && supercap.output_on;
     feedback->chassis_power_w = supercap.chassis_power_w;
     feedback->cap_energy = supercap.cap_energy;
     feedback->imu_valid = imu_is_fresh(tick);
-    feedback->heading_aligned = use_world_heading && feedback->imu_valid && world_heading_data.aligned;
-    feedback->chassis_yaw = feedback->imu_valid
-        ? (feedback->heading_aligned ? world_heading_data.world_yaw_rad : imu_data.yaw_rad) : 0.0f;
+    feedback->heading_aligned = use_world_heading && world_heading_is_fresh(tick);
+    feedback->chassis_yaw = feedback->heading_aligned
+        ? world_heading_data.world_yaw_rad : (feedback->imu_valid ? imu_data.yaw_rad : 0.0f);
     feedback->yaw_rate = feedback->imu_valid ? imu_data.yaw_rate : 0.0f;
     feedback->gimbal_online = gimbal_online;
     if (gimbal_online)
@@ -213,6 +228,41 @@ void chassis_port_feedback(uint32_t tick, bool use_world_heading, chassis_feedba
         feedback->motors[i].online = motor_state[i].has_feedback
             && motor_tick - motor_state[i].feedback_tick <= CHASSIS_MOTOR_FEEDBACK_TIMEOUT_MS;
     }
+    taskEXIT_CRITICAL();
+}
+
+void chassis_port_get_snapshot(chassis_port_snapshot_t *out)
+{
+    if (out == NULL)
+    {
+        return;
+    }
+    const float rpm_to_rad_s = 3.14159265f / (30.0f * CHASSIS_MOTOR_REDUCTION_RATIO);
+    uint32_t age_max = 0U;
+
+    taskENTER_CRITICAL();
+    const uint32_t motor_tick = osKernelGetTickCount();
+    for (uint32_t i = 0U; i < CHASSIS_MOTOR_COUNT; i++)
+    {
+        const int32_t torque = (motor_directions[i] < 0.0f)
+            ? -(int32_t)motor_state[i].raw.TorqueCurrent
+            : (int32_t)motor_state[i].raw.TorqueCurrent;
+        out->motors[i].speed_rad_s = (float)motor_state[i].raw.Speed * motor_directions[i] * rpm_to_rad_s;
+        out->motors[i].position = motor_directions[i] < 0.0f ? -motor_state[i].raw.Angle : motor_state[i].raw.Angle;
+        out->motors[i].torque_current = (int16_t)(torque > 32767 ? 32767 : torque);
+        out->motors[i].temperature_c = motor_state[i].raw.temp;
+        out->motors[i].online = motor_state[i].has_feedback
+            && motor_tick - motor_state[i].feedback_tick <= CHASSIS_MOTOR_FEEDBACK_TIMEOUT_MS;
+        out->wheel_output[i] = last_send_output[i];
+        const uint32_t age = motor_state[i].has_feedback ? (motor_tick - motor_state[i].feedback_tick) : 255U;
+        if (age > age_max)
+        {
+            age_max = age;
+        }
+    }
+    out->send_tick = last_send_tick;
+    out->send_seq = send_seq;
+    out->motor_age_max_ms = (uint8_t)(age_max > 255U ? 255U : age_max);
     taskEXIT_CRITICAL();
 }
 

@@ -231,8 +231,9 @@ static uart_radar_obs_t received_radar;
 static bool command_pending;
 static struct { uint32_t tick; bool online, pitch_status, energy_mechanis_done; } gimbal_data;
 static struct { bool valid; float yaw_rad, yaw_rate; } imu_data;
-static struct { bool aligned; float world_yaw_rad; } world_heading_data;
+static struct { bool aligned; float world_yaw_rad; uint32_t tick; } world_heading_data;
 static bool imu_is_fresh(uint32_t tick) { (void)tick; return imu_data.valid; }
+static bool world_heading_is_fresh(uint32_t tick) { (void)tick; return world_heading_data.aligned; }
 static struct { uint32_t update_tick[16]; uint32_t valid_mask; uint8_t payload; } judge_data;
 typedef struct { uint16_t command_id; unsigned data_id; uint16_t offset; uint8_t length; } uart_judge_packet_t;
 static const uart_judge_packet_t judge_packets[16] = {

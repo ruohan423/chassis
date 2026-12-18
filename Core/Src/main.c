@@ -28,7 +28,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "BMI088driver.h"
+#include "bmi088_driver.h"
 #include "user_dwt.h"
 /* USER CODE END Includes */
 

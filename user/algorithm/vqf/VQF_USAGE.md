@@ -6,33 +6,28 @@
 
 当前工程只使用六轴模式，不使用磁力计。`INS_Task()` 的实际流程如下：
 
-1. 启动时先完成 BMI088 静止陀螺仪校准；校准失败时不会进入 VQF 主循环。
-2. 校准成功后调用 `initVqf(0.001f, 0.0025f, 0.0f)`。
+1. 启动时先完成 BMI088 静止陀螺仪校准；校准失败时回退默认零偏并照常进入主循环。
+2. 启动就绪后调用 `initVqf(0.001f, 0.0025f, 0.0f)`。
 3. 只在 VQF 初始化后调用一次 `setBiasEstimate()`，写入校准得到的陀螺仪零偏和不确定度；
    后续不重复调用，避免重置 VQF 的在线零偏估计协方差。
-4. 任务每 1 ms 读取一次 BMI088，并调用 `updateGyr(gyro)`。
-5. 只有 `Calib_AccelReady()` 返回真时才调用 `updateAcc(accel)`；加速度计实际配置为 400 Hz。
+4. 任务每 1 ms 读取一次 BMI088 陀螺仪，并以 `DWT->CYCCNT` 实测步长调用 `updateGyrDt(gyro, dt)`。
+5. 先查询 `bmi088_accel_drdy()`，仅在有新样本且读取成功、未饱和时调用 `updateAcc(accel)`；加速度计实际配置为 400 Hz。
 6. 每个周期调用 `getQuat6D(quat6d)` 获取六轴姿态。
-7. 温度加热由公共 PWM 模块继续控制，不属于 VQF 的输入更新接口。
+7. 温度加热按 250 ms 节流读取并通过公共加热控制模块执行，不属于 VQF 的输入更新接口。
 
 当前工程的数据单位为：陀螺仪 `rad/s`，加速度 `m/s^2`，温度 `°C`。传感器驱动、
 校准器和 VQF 之间不做重复的单位往返转换。
 
 ## 1. 文件和接口说明
 
-本文针对 `vqf/vqf.c` 和 `vqf/vqf.h` 版本。使用时编译该目录下的 `vqf.c`，并包含对应的 `vqf.h`。
+本文针对 `vqf/vqf.c` 和 `vqf/vqf.h` 版本。使用时编译该目录下的 `vqf.c`（并链接 CMSIS-DSP 对应源文件），包含对应的 `vqf.h`。
 
-当前头文件中默认定义：
+当前头文件默认对齐官方 `VQF_SINGLE_PRECISION` 语义（姿态与矩阵运算使用 `float`，二阶 Butterworth IIR 系数与状态保留 `double`，避免 `b0 ≈ 3.47e-7` 截断失真）：
 
 ```c
 #define VQF_SINGLE_PRECISION
-```
-
-因此：
-
-```c
 typedef float vqf_real_t;
-typedef float vqf_double_t;
+typedef double vqf_double_t;
 ```
 
 ## 2. 初始化
@@ -77,23 +72,9 @@ Fs = 1 / Ts
 5 Hz    -> 0.2 s
 ```
 
-### 默认陀螺仪周期
+### 参数有效性约束
 
-`vqf/vqf.c` 中定义了：
-
-```c
-#define TICK_INTERVAL (4.0f * 0.000313f)
-```
-
-其值为：
-
-```text
-0.001252 s = 1.252 ms
-约 798.7 Hz
-```
-
-当前工程不会依赖这个默认值，因为 `INS_Task()` 明确传入 `0.001f`。当其他调用者传入
-`gyrTs <= 0` 时，`vqf/vqf.c` 才会使用该兜底值。
+调用 `initVqf()` 时必须传入有效的正采样周期 `gyrTs > 0`；当 `accTs <= 0` 或 `magTs <= 0` 时，内部自动回退使用 `gyrTs`。二阶 Butterworth 滤波器在 `tau <= 0`、`ts <= 0` 或 `tau < ts / 2` 时自动切换为直通系数 `{1, 0, 0, 0, 0}`，避免除零或奈奎斯特边界失稳。
 
 ## 3. 输入数据单位
 
@@ -372,56 +353,24 @@ bool getRestDetected(void);
 
 ### 9.2 静止偏差
 
-```c
-void getRelativeRestDeviations(vqf_real_t out[2]);
-```
+### 9.2 磁场状态与参数控制
 
-返回相对于阈值的静止偏差：
-
-```text
-out[0]：陀螺仪偏差 / restThGyr
-out[1]：加速度偏差 / restThAcc
-```
-
-小于 `1.0` 通常表示低于对应阈值。
-
-### 9.3 磁场状态
+当前工程 `vqf.h` 导出的辅助状态与参数接口如下（其余内部状态函数均为模块私有 `static`）：
 
 ```c
+bool getRestDetected(void);
 bool getMagDistDetected(void);
-vqf_real_t getMagRefNorm(void);
-vqf_real_t getMagRefDip(void);
-void setMagRef(vqf_real_t norm, vqf_real_t dip);
-```
-
-- `getMagDistDetected()`：是否检测到磁场干扰；
-- `getMagRefNorm()`：磁场参考模长；
-- `getMagRefDip()`：磁场参考倾角，单位弧度；
-- `setMagRef()`：手动设置磁场参考值。
-
-### 9.4 偏置和参数控制
-
-```c
-void setBiasEstimate(vqf_real_t bias[3], vqf_real_t sigma);
-void setMotionBiasEstEnabled(bool enabled);
-void setRestBiasEstEnabled(bool enabled);
-void setMagDistRejectionEnabled(bool enabled);
-void setTauAcc(vqf_real_t tauAcc);
-void setTauMag(vqf_real_t tauMag);
-void setRestDetectionThresholds(vqf_real_t thGyr,
-                                vqf_real_t thAcc);
-void resetState(void);
+void setBiasEstimate(const vqf_real_t *bias, vqf_real_t sigma);
+void setTauAcc(vqf_real_t tau_acc);
 ```
 
 单位要求：
 
 - `setBiasEstimate()` 的 `bias`：`rad/s`；
 - `setBiasEstimate()` 的 `sigma`：`rad/s`；
-- `setTauAcc()`、`setTauMag()`：秒；
-- `setRestDetectionThresholds()` 的 `thGyr`：`rad/s`；
-- `setRestDetectionThresholds()` 的 `thAcc`：与 `acc` 输入相同的单位。
+- `setTauAcc()`：`s`（若 `tau_acc < accTs / 2` 将自动切为直通）。
 
-调用 `initVqf()` 会重新执行默认参数初始化。因此如果需要自定义参数，应在 `initVqf()` 之后设置。
+调用 `initVqf()` 会重新执行默认参数初始化并重置全部滤波状态。因此如果需要自定义参数，应在 `initVqf()` 之后设置。
 
 ## 10. BMI088 调用示例
 

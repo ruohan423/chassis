@@ -44,6 +44,17 @@ static void can_on_rx(CAN_HandleTypeDef *handle, const user_can_frame_t *frame)
 
     switch (frame->id)
     {
+        case SUPERCAP_LEGACY_ID:
+        {
+            if (frame->length != SUPER_CAPACITOR_STATUS_LENGTH)
+            {
+                return;
+            }
+
+            supercap_mark_legacy();
+            break;
+        }
+
         case SUPER_CAPACITOR_RX_ID:
         {
             if (frame->length != SUPER_CAPACITOR_STATUS_LENGTH)
@@ -251,9 +262,9 @@ void can_send_imu(void)
         /* 0x312 无姿态有效位，不补发无效或过期样本。 */
         return;
     }
-    /* 0x312 恒为底盘本地 IMU 航向。 */
-    const float yaw_rad = imu_data.yaw_rad;
-const bool heat_valid = judge_is_fresh(&judge_data, JUDGE_DATA_ROBOT_STATUS, now_tick)
+    /* 0x312 恒为底盘本地去零偏偏航角速度，不发送会随时间累积漂移的本地 yaw。 */
+    const float yaw_rate_rad_s = imu_data.yaw_rate;
+    const bool heat_valid = judge_is_fresh(&judge_data, JUDGE_DATA_ROBOT_STATUS, now_tick)
         && judge_is_fresh(&judge_data, JUDGE_DATA_POWER_HEAT, now_tick);
     const uint16_t heat_now = heat_valid ? judge_data.power_heat.shooter_17mm_barrel_heat : 0U;
     const uint16_t heat_limit = heat_valid ? judge_data.robot_status.shooter_barrel_heat_limit : 0U;
@@ -266,8 +277,10 @@ const bool heat_valid = judge_is_fresh(&judge_data, JUDGE_DATA_ROBOT_STATUS, now
     }
 
     uint8_t imu_frame[CAN_COMMUN_IMU_LENGTH];
-    const int16_t yaw = (int16_t)lroundf(yaw_rad / CAN_COMMUN_ANGLE_LSB_RAD);
-    memcpy(&imu_frame[0], &yaw, sizeof(yaw));
+    const float rate_scaled = isfinite(yaw_rate_rad_s)
+        ? (yaw_rate_rad_s / CAN_COMMUN_YAW_RATE_LSB_RAD_S) : 0.0f;
+    const int16_t yaw_rate = (int16_t)lroundf(fminf(fmaxf(rate_scaled, -32767.0f), 32767.0f));
+    memcpy(&imu_frame[0], &yaw_rate, sizeof(yaw_rate));
     memcpy(&imu_frame[2], &heat_now, sizeof(heat_now));
     memcpy(&imu_frame[4], &heat_limit, sizeof(heat_limit));
     const float speed_scaled = bullet_mps / CAN_COMMUN_BULLET_SPEED_LSB_M_S;

@@ -43,7 +43,7 @@ for name in ("HAL_CAN_RxFifo0MsgPendingCallback", "HAL_CAN_RxFifo1MsgPendingCall
 cap_path = "user/module/supercapacitor/super_capacitor.c"
 cap_text = (ROOT / cap_path).read_text()
 source += cap_text[cap_text.index("/* 电容协议"):cap_text.index("void supercap_update_status")]
-for name in ("supercap_update_status", "supercap_get_data", "supercap_build_cmd", "supercap_build_enable"):
+for name in ("supercap_update_status", "supercap_mark_legacy", "supercap_get_data", "supercap_build_cmd", "supercap_build_enable"):
     source += extract(cap_path, name)
 comm_text = base["comm_text"]
 source += "\n".join(re.findall(r"^#define CAN_COMMUN_.*$", comm_text, re.M)) + "\n"
@@ -80,7 +80,7 @@ static void devices_reset(void)
     memset(motor_state, 0, sizeof(motor_state)); memset(&capacitor_data, 0, sizeof(capacitor_data));
     memset(&gimbal_data, 0, sizeof(gimbal_data)); memset(gimbal_history, 0, sizeof(gimbal_history));
     gimbal_history_head = gimbal_history_count = 0;
-    has_rx = false; last_rx_tick = 0; critical_depth = 0;
+    has_rx = has_legacy_rx = false; last_rx_tick = legacy_rx_tick = 0; critical_depth = 0;
     supercap_enable_sent = supercap_offline_timed = false; supercap_offline_tick = 0;
     memset(&supercap_enable_tx, 0, sizeof(supercap_enable_tx));
     can1_rx_cb = can2_rx_cb = NULL;
@@ -197,15 +197,15 @@ static void test_cap_gimbal(void)
     receive(2, SUPER_CAPACITOR_RX_ID, CAN_ID_EXT, CAN_RTR_DATA, 8, bytes);
     receive(2, SUPER_CAPACITOR_RX_ID, CAN_ID_STD, CAN_RTR_REMOTE, 8, bytes);
     receive(2, SUPER_CAPACITOR_RX_ID + 1, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
-    /* 已退役的 0x051 即使长度正确也不能覆盖有效数据或刷新接收 tick。 */
+    /* 0x051 只标记旧版在场，不能覆盖有效数据或刷新 0x052 接收 tick；在 0x052 在线时 legacy_seen 保持 false。 */
     status_bytes(bytes, 20, 1, 0);
-    receive(2, 0x051, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
-    clock_tick = 101; supercap_get_data(&data); assert(data.online && !data.error && data.cap_energy == 200);
+    receive(2, SUPERCAP_LEGACY_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
+    clock_tick = 101; supercap_get_data(&data); assert(data.online && !data.error && !data.legacy_seen && data.cap_energy == 200);
     clock_tick = 102; supercap_get_data(&data); assert(!data.online);
-    status_bytes(bytes, -5.0f, 2, 255); receive(2, SUPER_CAPACITOR_RX_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
-    supercap_get_data(&data); assert(data.online && data.error && data.chassis_power_w == -5.0f);
-    status_bytes(bytes, 0, 0, 0); receive(2, SUPER_CAPACITOR_RX_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
-    supercap_get_data(&data); assert(data.online && !data.error);
+    status_bytes(bytes, -5.0f, 0xC2, 250); receive(2, SUPER_CAPACITOR_RX_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
+    supercap_get_data(&data); assert(data.online && data.error && data.output_on && data.chassis_power_w == -5.0f && !data.legacy_seen);
+    status_bytes(bytes, 0, 0xC0, 0); receive(2, SUPER_CAPACITOR_RX_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
+    supercap_get_data(&data); assert(data.online && !data.error && data.output_on);
     clock_tick = UINT32_MAX - 10; receive(2, SUPER_CAPACITOR_RX_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
     clock_tick = 89; supercap_get_data(&data); assert(data.online); clock_tick = 90; supercap_get_data(&data); assert(!data.online);
     for (unsigned i = 0; i < 60; i++)
@@ -270,7 +270,8 @@ static void test_cap_protocol(void)
         assert(data.chassis_power_w == (float)raw / 64.0f - 256.0f);
         assert(data.referee_power_w == (float)referee / 64.0f - 256.0f);
         assert(data.chassis_limit_w == 0x1234 && data.cap_energy == (uint8_t)raw);
-        assert(data.status_code == (uint8_t)raw && data.error == ((uint8_t)raw != 0));
+        assert(data.status_code == (uint8_t)raw && data.error == (((uint8_t)raw & SUPERCAP_ERROR_MASK) != 0));
+        assert(data.output_on == (((uint8_t)raw & SUPERCAP_OUTPUT_AB) != 0));
     }
     const supercap_data_t saved = data;
     memset(bytes, 0, sizeof(bytes)); clock_tick++;
@@ -284,14 +285,14 @@ static void test_cap_protocol(void)
     supercap_get_data(&data); assert(memcmp(&saved, &data, sizeof(data)) == 0);
     clock_tick = last_rx_tick + 100; supercap_get_data(&data); assert(data.online);
     clock_tick++; supercap_get_data(&data); assert(!data.online);
-    status_bytes(bytes, 80.5f, 0, 200); bytes[5] = 0xcd; bytes[6] = 0xab;
-    receive(2, 0x051, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
+    status_bytes(bytes, 80.5f, 0xC0, 200); bytes[5] = 0xcd; bytes[6] = 0xab;
+    receive(2, SUPERCAP_LEGACY_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
     supercap_get_data(&data);
-    assert(!data.online && data.chassis_power_w == saved.chassis_power_w);
+    assert(!data.online && data.legacy_seen && data.chassis_power_w == saved.chassis_power_w);
     assert(data.referee_power_w == saved.referee_power_w && data.chassis_limit_w == saved.chassis_limit_w);
     receive(2, SUPER_CAPACITOR_RX_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
     supercap_get_data(&data);
-    assert(data.online && data.referee_power_w == 0.0f);
+    assert(data.online && !data.legacy_seen && !data.error && data.output_on && data.referee_power_w == 0.0f);
     assert(data.chassis_power_w == 80.5f && data.chassis_limit_w == 0xabcd && data.cap_energy == 200);
     /* 逐个标志验证位置；保留位清零，比例与功率/能量按线格式完整发送。 */
     for (unsigned flags = 0; flags < 256; flags++)
@@ -306,25 +307,65 @@ static void test_cap_protocol(void)
     assert(bytes[0] == 0 && bytes[1] == 255 && bytes[2] == 255 && bytes[3] == 255 && bytes[4] == 255);
     supercap_build_enable(bytes); assert(bytes[0] == 0x83);
     for (unsigned i = 1; i < 8; i++) assert(bytes[i] == 0);
-    /* 保留500 ms探测截止：晚启动且只发旧格式的板端不能完成协商，记录此限制。 */
-    devices_reset(); chassis_port_supercap(100, 0, false, false); assert(submit_count == 1);
+    /* 阶段三：晚启动或重启后退回 0x051 的板端触发有界 0x80 新版协商，无节点或非法 0x051 不发帧。 */
+    devices_reset(); chassis_port_supercap(100, 30, false, false); assert(submit_count == 1 && submitted[0][0] == 0x80);
     clock_tick = 500; mailboxes_free();
-    receive(2, 0x051, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
-    supercap_get_data(&data); assert(!data.online);
-    chassis_port_supercap(100, 0, data.online, false); assert(submit_count == 1);
+    chassis_port_supercap(100, 30, false, false); assert(submit_count == 1);
+    /* 非法 0x051（CAN1、非8字节、扩展帧、远程帧）均不得触发协商。 */
+    receive(1, SUPERCAP_LEGACY_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
+    receive(2, SUPERCAP_LEGACY_ID, CAN_ID_STD, CAN_RTR_DATA, 7, bytes);
+    receive(2, SUPERCAP_LEGACY_ID, CAN_ID_EXT, CAN_RTR_DATA, 8, bytes);
+    receive(2, SUPERCAP_LEGACY_ID, CAN_ID_STD, CAN_RTR_REMOTE, 8, bytes);
+    supercap_get_data(&data); assert(!data.online && !data.legacy_seen);
+    chassis_port_supercap(100, 30, data.online, false); assert(submit_count == 1);
+    /* 60 s 后板端晚启动发出合法 0x051：仍不判 online，但触发 0x80 协商帧。 */
     clock_tick = 60000;
-    chassis_port_supercap(100, 0, false, false); assert(submit_count == 1);
-    bytes[0] = 0;
+    receive(2, SUPERCAP_LEGACY_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
+    supercap_get_data(&data); assert(!data.online && data.legacy_seen);
+    chassis_port_supercap(100, 30, data.online, false);
+    assert(submit_count == 2 && submitted[1][0] == 0x80 && submitted[1][1] == 100 && submitted[1][3] == 30);
+    /* 0x051 消失超过 100 ms 后自动停发，避免无节点时持续报错。 */
+    clock_tick = 60101; mailboxes_free();
+    supercap_get_data(&data); assert(!data.online && !data.legacy_seen);
+    chassis_port_supercap(100, 30, data.online, false); assert(submit_count == 2);
+    /* 再次收到 0x051 -> 协商切到 0x052（0x40 无错 AB 关）-> 发送唯一一次 0x83 重启。 */
+    clock_tick = 60200;
+    receive(2, SUPERCAP_LEGACY_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
+    supercap_get_data(&data); assert(!data.online && data.legacy_seen);
+    chassis_port_supercap(100, 30, data.online, false); assert(submit_count == 3 && submitted[2][0] == 0x80);
+    status_bytes(bytes, 0, 0x40, 200);
     receive(2, SUPER_CAPACITOR_RX_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
-    supercap_get_data(&data); assert(data.online);
-    chassis_port_supercap(100, 0, data.online, true); assert(submit_count == 2);
-    puts("超电协商边界: 晚于500ms且默认仅0x051的板端不能恢复；主动0x052可恢复，未改变原探测策略");
+    supercap_get_data(&data); assert(data.online && !data.legacy_seen && !data.error && !data.output_on);
+    mailboxes_free();
+    chassis_port_supercap(100, 30, data.online, !data.error); assert(submit_count == 4 && submitted[3][0] == 0x83);
+    /* 模拟 0x83 TXOK 后板端重启超过 700 ms，重启后恢复默认 0x051；应协商回 0x052 并只发 0x81，不再重启。 */
+    finish(&hcan2, supercap_enable_tx.mailbox == CAN_TX_MAILBOX0 ? 0U : supercap_enable_tx.mailbox == CAN_TX_MAILBOX1 ? 1U : 2U, CAN_TSR_TXOK0);
+    host_can2.TSR |= 7U << 26;
+    clock_tick = 60350; /* 0x052 已过期，离线分支须锁存 TXOK 完成的 supercap_enable_sent。 */
+    supercap_get_data(&data); assert(!data.online);
+    chassis_port_supercap(100, 30, data.online, false);
+    assert(supercap_enable_sent && submit_count == 5 && submitted[4][0] == 0x80);
+    clock_tick = 61000; mailboxes_free(); /* 已超 500 ms 探测窗，板端此时完成复位并重发 0x051。 */
+    receive(2, SUPERCAP_LEGACY_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
+    supercap_get_data(&data); assert(!data.online && data.legacy_seen);
+    chassis_port_supercap(100, 30, data.online, false); assert(submit_count == 6 && submitted[5][0] == 0x80);
+    status_bytes(bytes, 10.0f, 0xC0, 200);
+    receive(2, SUPER_CAPACITOR_RX_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
+    supercap_get_data(&data); assert(data.online && !data.legacy_seen && !data.error && data.output_on);
+    mailboxes_free();
+    chassis_port_supercap(100, 30, data.online, !data.error); assert(submit_count == 7 && submitted[6][0] == 0x81);
+    for (unsigned i = 0; i < submit_count; i++) if (i != 3) assert((submitted[i][0] & SUPERCAP_RESTART) == 0);
+    puts("超电新版协商: 晚启动/重启后0x051触发有界0x80协商、消失100ms停发、非法0x051拒绝及切回0x052后仅发0x81通过");
+    clock_tick = UINT32_MAX - 10;
+    receive(2, SUPERCAP_LEGACY_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
+    clock_tick = 89; supercap_get_data(&data); assert(!data.online && data.legacy_seen);
+    clock_tick = 90; supercap_get_data(&data); assert(!data.online && !data.legacy_seen);
     clock_tick = UINT32_MAX - 10;
     receive(2, SUPER_CAPACITOR_RX_ID, CAN_ID_STD, CAN_RTR_DATA, 8, bytes);
     clock_tick = 89; supercap_get_data(&data); assert(data.online);
     clock_tick = 90; supercap_get_data(&data); assert(!data.online);
     assert(critical_depth == 0);
-    puts("CAN 超电协议: 仅0x052两路功率全量程、0x051不覆盖/不刷新、板端上限、状态码、长度/总线/IDE/RTR、全部命令位/比例/保留字节、超时/回绕通过");
+    puts("CAN 超电协议: 0x052两路功率全量程、状态位(错误/AB输出)、0x051有界协商且不覆盖数据、命令位/比例/保留字节、超时/回绕通过");
 }
 static void test_board_tx(void)
 {

@@ -160,17 +160,19 @@ static bool uart_send_state(uint32_t now_tick)
     {
         return false;
     }
-    if (!imu_is_fresh(now_tick))
+    const bool world_fresh = world_heading_is_fresh(now_tick);
+    const bool local_fresh = imu_is_fresh(now_tick);
+    if (!world_fresh && !local_fresh)
     {
         if (previous_lock == 0)
         {
             (void)osKernelRestoreLock(previous_lock);
         }
-        /* 现有协议没有姿态有效位，无效或过期时不发状态帧，裁判转发仍继续。 */
+        /* 现有协议没有姿态有效位，世界航向与本地姿态均无效或过期时不发状态帧，裁判转发仍继续。 */
         return false;
     }
-    yaw_rad = world_heading_data.aligned ? world_heading_data.world_yaw_rad : imu_data.yaw_rad;
-    wz_rad_s = imu_data.yaw_rate;
+    yaw_rad = world_fresh ? world_heading_data.world_yaw_rad : imu_data.yaw_rad;
+    wz_rad_s = local_fresh ? imu_data.yaw_rate : 0.0f;
     if (previous_lock == 0)
     {
         (void)osKernelRestoreLock(previous_lock);

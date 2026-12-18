@@ -8,7 +8,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 base = runpy.run_path(str(Path(__file__).with_name("chassis_regression.py")))
 support = base["support"].replace(
-    "typedef struct { bool online, error; float chassis_power_w; uint8_t cap_energy; } supercap_data_t;\n"
+    "typedef struct { bool online, error, output_on; float chassis_power_w; uint8_t cap_energy; } supercap_data_t;\n"
     "static void supercap_get_data(supercap_data_t *out) { memset(out, 0, sizeof(*out)); }",
     '#include "super_capacitor.h"',
 )
@@ -38,7 +38,8 @@ void cap_power_reset(void);
 #undef chassis_power_protect
 static void test_cap_chain(void)
 {
-    uint8_t bytes[8] = {0, 0x20, 0x54, 0x00, 0x50, 0x96, 0, 255};
+    /* 0xC0: AB 输出已开启 + 新版反馈 + 无错误，额定满电 250。 */
+    uint8_t bytes[8] = {0xC0, 0x20, 0x54, 0x00, 0x50, 0x96, 0, 250};
     chassis_feedback_t feedback;
     chassis_command_t command = {.stick_x = 1.0f};
     refresh_sources(1000);
@@ -47,19 +48,33 @@ static void test_cap_chain(void)
     judge_data.robot_status.chassis_power_limit = 100;
     judge_data.power_heat.buffer_energy = 30;
     chassis_port_feedback(clock_tick, false, &feedback);
-    assert(feedback.referee_online && feedback.supercap_online && feedback.supercap_enabled);
-    assert(feedback.chassis_power_w == 80.5f && feedback.cap_energy == 255);
+    assert(feedback.referee_online && feedback.supercap_online && feedback.supercap_allow && feedback.supercap_enabled);
+    assert(feedback.chassis_power_w == 80.5f && feedback.cap_energy == 250);
     supercap_data_t cap; supercap_get_data(&cap);
-    assert(cap.online && cap.referee_power_w == 64 && cap.chassis_limit_w == 150);
+    assert(cap.online && !cap.error && cap.output_on && cap.referee_power_w == 64 && cap.chassis_limit_w == 150);
     /* 两路功率不混用，保持原 boost 和不限功率策略。 */
     cap_power_init(0.002f);
     assert(cap_power_limit(false, true, &feedback) == 150.0f);
     assert(cap_power_limit(true, false, &feedback) == 480.0f);
+    /* 0x40: 新版反馈 + 无错误 + AB 未开启 -> 允许请求开启 DCDC，但不提前允许 boost。 */
+    bytes[0] = 0x40;
     supercap_update_status(bytes);
     chassis_port_feedback(clock_tick, false, &feedback);
+    assert(feedback.supercap_online && feedback.supercap_allow && !feedback.supercap_enabled);
+    cap_power_reset();
+    assert(cap_power_limit(false, true, &feedback) == 100.0f);
+    assert(chassis_init(0.002f)); actChassis = CHASSIS_FREE;
+    cap_send_cycle = cap_send_period - 1;
+    assert(chassis_update(&command, clock_tick));
+    assert(cap_online && cap_enable);
+    /* AB 开启后（0xC0，含 WPT/limitFactor 高位 0xFC 均无错）放开 boost。 */
+    bytes[0] = 0xFC;
+    supercap_update_status(bytes);
+    chassis_port_feedback(clock_tick, false, &feedback);
+    assert(feedback.supercap_online && feedback.supercap_allow && feedback.supercap_enabled);
     cap_power_reset();
     assert(cap_power_limit(false, true, &feedback) == 150.0f);
-    supercap_get_data(&cap); assert(cap.online && cap.referee_power_w == 64);
+    supercap_get_data(&cap); assert(cap.online && !cap.error && cap.output_on && cap.referee_power_w == 64);
     /* 同一裁判链路动态改变上限：不硬编码100 W，发送仍只转发基础上限。 */
     const uint16_t limits[] = {150, 120, 50};
     for (unsigned i = 0; i < sizeof(limits) / sizeof(limits[0]); i++)
@@ -82,15 +97,17 @@ static void test_cap_chain(void)
     cap_power_reset(); assert(cap_power_limit(false, true, &feedback) == 100.0f);
     feedback.cap_energy = 9;
     cap_power_reset(); assert(cap_power_limit(false, true, &feedback) == 100.0f);
-    feedback.cap_energy = 132;
-    cap_power_reset(); assert(cap_power_limit(false, true, &feedback) == 125.0f);
+    feedback.cap_energy = 129;
+    cap_power_reset(); assert(fabsf(cap_power_limit(false, true, &feedback) - (100.0f + 50.0f * 120.0f / 241.0f)) < 1e-4f);
+    feedback.cap_energy = 250;
+    cap_power_reset(); assert(cap_power_limit(false, true, &feedback) == 150.0f);
     feedback.cap_energy = 255;
     cap_power_reset(); assert(cap_power_limit(false, true, &feedback) == 150.0f);
     feedback.buffer_energy_j = 15.0f;
     cap_power_reset(); assert(cap_power_limit(false, true, &feedback) == 75.0f);
     feedback.buffer_energy_j = 0.0f;
     cap_power_reset(); assert(cap_power_limit(false, true, &feedback) == 0.0f);
-    puts("功率预算: 移除固定15W、150/120/50W实时裁判上限与发送、0/9/132/255电量的0~50W boost、缓冲降额通过");
+    puts("功率预算: 移除固定15W、150/120/50W实时裁判上限与发送、0/9/129/250/255电量(满电250)的0~50W boost、缓冲降额通过");
     /* 真实 chassis_update 的 30 ms 分频调用把裁判 W/J 和电容状态传入发送边界。 */
     assert(chassis_init(0.002f)); actChassis = CHASSIS_FREE;
     cap_send_cycle = cap_send_period - 1;
@@ -105,21 +122,39 @@ static void test_cap_chain(void)
     cap_send_cycle = cap_send_period - 1;
     assert(chassis_update(&command, clock_tick));
     assert(cap_power == 100 && cap_buffer == 45 && cap_enable);
-    /* 板端错误只关闭 boost/主动使能，保留正常测量；原错误判据不变。 */
-    bytes[0] = 2; supercap_update_status(bytes);
+    /* 不限功率模式（s2=1）无论裁判在线与否一律发 CHASSIS_SUPPLY_POWER_LIMIT_W（480 W），保持允许充电。 */
+    actChassis = CHASSIS_FREE_UNLIMITED;
+    cap_send_cycle = cap_send_period - 1;
+    assert(chassis_update(&command, clock_tick));
+    assert(cap_power == (uint16_t)CHASSIS_SUPPLY_POWER_LIMIT_W && cap_buffer == 45 && cap_enable);
+    referee_fresh = false;
+    actChassis = CHASSIS_SPIN_UNLIMITED;
+    cap_send_cycle = cap_send_period - 1;
+    assert(chassis_update(&command, clock_tick));
+    assert(cap_power == (uint16_t)CHASSIS_SUPPLY_POWER_LIMIT_W && cap_buffer == CHASSIS_SUPERCAP_OFFLINE_BUFFER_J && cap_enable);
+    referee_fresh = true;
+    actChassis = CHASSIS_FREE;
+    cap_send_cycle = cap_send_period - 1;
+    assert(chassis_update(&command, clock_tick));
+    assert(cap_power == 100 && cap_buffer == 45 && cap_enable);
+    /* 板端错误等级非零（低2位）：即使 AB 仍为 1（0xC2）也禁止请求开启和 boost，保留正常测量。 */
+    bytes[0] = 0xC2; supercap_update_status(bytes);
     chassis_port_feedback(clock_tick, false, &feedback);
-    assert(feedback.supercap_online && !feedback.supercap_enabled);
+    assert(feedback.supercap_online && !feedback.supercap_allow && !feedback.supercap_enabled);
     cap_power_reset(); assert(cap_power_limit(false, true, &feedback) == 100.0f);
+    cap_send_cycle = cap_send_period - 1;
+    assert(chassis_update(&command, clock_tick));
+    assert(cap_online && !cap_enable);
     /* 过期后电机模型接管；下一有效帧自动恢复，不锁存或请求重启。 */
     refresh_sources(1101); chassis_port_feedback(clock_tick, false, &feedback);
-    assert(!feedback.supercap_online && !feedback.supercap_enabled);
+    assert(!feedback.supercap_online && !feedback.supercap_allow && !feedback.supercap_enabled);
     feedback.chassis_power_w = 1000000.0f;
     cap_power_reset(); assert(cap_power_limit(false, true, &feedback) == 100.0f);
-    bytes[0] = 0; supercap_update_status(bytes);
+    bytes[0] = 0xC0; supercap_update_status(bytes);
     chassis_port_feedback(clock_tick, false, &feedback);
-    assert(feedback.supercap_online && feedback.supercap_enabled);
+    assert(feedback.supercap_online && feedback.supercap_allow && feedback.supercap_enabled);
     assert(critical_depth == 0);
-    puts("超电信息链: 0x052功率 -> 真实底盘快照/积分/boost、裁判W/J优先、离线50%缓冲30J、错误/过期降级和恢复通过");
+    puts("超电信息链: 0x052状态位分离(请求vs助力)、250满电标定、裁判W/J优先、离线30J缓冲、错误/过期降级和恢复通过");
 }
 int main(void)
 {

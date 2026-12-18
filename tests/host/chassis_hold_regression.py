@@ -39,10 +39,16 @@ static void setup_hold(chassis_command_t *command)
 }
 static void assert_reset(void)
 {
-    assert(!hold_active && isnan(vx_pid.last_error) && isnan(vy_pid.last_error)
+    assert(!hold_active && !auto_hold_active && auto_hold_cycles == 0U
+        && isnan(vx_pid.last_error) && isnan(vy_pid.last_error)
         && isnan(wz_pid.last_error) && isnan(follow_pid.last_error));
     for (unsigned i = 0; i < 4; i++)
-        assert(isnan(wheel_pid[i].last_error) && wheel_pid[i].integral == 0);
+    {
+        assert(isnan(wheel_pid[i].last_error) && wheel_pid[i].i_out == 0
+            && wheel_pid[i].ext_sat == 0 && !wheel_pid[i].i_frozen);
+        assert(isnan(hold_pid[i].last_error) && hold_pid[i].i_out == 0
+            && hold_pid[i].ext_sat == 0 && !hold_pid[i].i_frozen);
+    }
 }
 int main(void)
 {
@@ -77,7 +83,10 @@ int main(void)
     assert(chassis_update(&c, clock_tick) && zero_output()); assert_reset();
     c.nav_behavior = CHASSIS_BEHAVIOR_TRANSLATE;
     assert(chassis_update(&c, clock_tick) && zero_output()); assert_reset();
-    imu_data.valid = true; world_heading_data.aligned = true;
+    /* AUTO 下即使本地 IMU 无效，只要世界航向新鲜对齐也允许正常运动。 */
+    imu_data.valid = false; world_heading_data.aligned = true; world_heading_data.tick = clock_tick;
+    assert(chassis_update(&c, clock_tick) && !zero_output());
+    imu_data.valid = true; world_heading_data.aligned = true; world_heading_data.tick = clock_tick;
     assert(chassis_update(&c, clock_tick) && !zero_output());
     c.nav_online = false;
     assert(chassis_update(&c, clock_tick) && zero_output()); assert_reset();
@@ -158,6 +167,99 @@ int main(void)
     /* 温度降额后制动力矩过小，模型可行解仅存在于放大输出的一侧，禁止误用 s=1。 */
     assert(chassis_update(&c, clock_tick) && zero_output());
     puts("HOLD: 零功率预算且 0～1 内无可行缩放时零输出，通过");
+
+    /* HOLD 位置环速率阻尼：零位置误差但存在轮速时，d_out = -CHASSIS_HOLD_KD * speed_rad_s 施加反向阻尼。 */
+    setup_hold(&c);
+    referee_fresh = false;
+    assert(chassis_update(&c, clock_tick) && zero_output());
+    motor_state[0].raw.Speed = 100;
+    assert(chassis_update(&c, clock_tick));
+    assert(hold_pid[0].d_out < 0.0f && hold_pid[0].output < 0.0f && sent_output[0] < 0.0f);
+    motor_state[0].raw.Speed = -100;
+    assert(chassis_update(&c, clock_tick));
+    assert(hold_pid[0].d_out > 0.0f && hold_pid[0].output > 0.0f && sent_output[0] > 0.0f);
+    puts("HOLD: 位置环实测轮速阻尼（pid_calculator_calculate_rate）双向生效，通过");
+
+    /* 自由模式自动驻车：仅对 CHASSIS_FREE_UNLIMITED 生效，
+     * 限制功率直控 CHASSIS_FREE 及 AUTO（含 TRANSLATE / DIRECT）均不自动切 HOLD。 */
+    setup_hold(&c);
+    c = (chassis_command_t){.nav_online = true, .nav_behavior = CHASSIS_BEHAVIOR_TRANSLATE};
+    actChassis = CHASSIS_AUTO;
+    world_heading_data.aligned = true;
+    world_heading_data.tick = clock_tick;
+    for (unsigned n = 0; n < auto_hold_confirm_limit + 10U; n++)
+        assert(chassis_update(&c, clock_tick) && !hold_active && !auto_hold_active);
+    c.nav_behavior = CHASSIS_BEHAVIOR_DIRECT;
+    for (unsigned n = 0; n < auto_hold_confirm_limit + 10U; n++)
+        assert(chassis_update(&c, clock_tick) && !hold_active && !auto_hold_active);
+    setup_hold(&c);
+    c = (chassis_command_t){0};
+    actChassis = CHASSIS_FREE;
+    for (unsigned n = 0; n < auto_hold_confirm_limit + 10U; n++)
+        assert(chassis_update(&c, clock_tick) && !hold_active && !auto_hold_active && auto_hold_cycles == 0U);
+    {
+        setup_hold(&c);
+        c = (chassis_command_t){0};
+        actChassis = CHASSIS_FREE_UNLIMITED;
+        /* 高于低速阈值（整车 x 速 > 0.08 m/s）时不累计也不切入。 */
+        motor_state[0].raw.Speed = 300;
+        motor_state[1].raw.Speed = 300;
+        motor_state[2].raw.Speed = -300;
+        motor_state[3].raw.Speed = -300;
+        for (unsigned n = 0; n < auto_hold_confirm_limit + 5U; n++)
+            assert(chassis_update(&c, clock_tick) && !hold_active && auto_hold_cycles == 0U);
+        /* 低速累计中途被速度尖峰打断必须清零重新计时。 */
+        for (unsigned i = 0; i < 4; i++) motor_state[i].raw.Speed = 0;
+        for (unsigned n = 0; n < auto_hold_confirm_limit - 1U; n++)
+            assert(chassis_update(&c, clock_tick) && !hold_active && !auto_hold_active);
+        assert(auto_hold_cycles == auto_hold_confirm_limit - 1U);
+        motor_state[0].raw.Speed = 300;
+        motor_state[1].raw.Speed = 300;
+        motor_state[2].raw.Speed = -300;
+        motor_state[3].raw.Speed = -300;
+        assert(chassis_update(&c, clock_tick) && !hold_active && auto_hold_cycles == 0U);
+        /* 连续低速满确认拍数后精确切入 HOLD 并锁住当前四轮位置。 */
+        for (unsigned i = 0; i < 4; i++) motor_state[i].raw.Speed = 0;
+        for (unsigned n = 0; n < auto_hold_confirm_limit - 1U; n++)
+            assert(chassis_update(&c, clock_tick) && !hold_active && !auto_hold_active);
+        assert(chassis_update(&c, clock_tick) && hold_active && auto_hold_active);
+        const int32_t auto_origin = hold_position[0];
+        /* 滞回：外力推车使轮速超阈值且产生位移时，仍保持 HOLD 输出恢复与阻尼力矩。 */
+        motor_state[0].raw.Angle += 1000;
+        motor_state[0].raw.Speed = 300;
+        motor_state[1].raw.Speed = 300;
+        motor_state[2].raw.Speed = -300;
+        motor_state[3].raw.Speed = -300;
+        assert(chassis_update(&c, clock_tick) && hold_active && auto_hold_active
+            && hold_position[0] == auto_origin && sent_output[0] < 0.0f);
+        /* 切回限制功率直控 CHASSIS_FREE 须立即退出自动驻车。 */
+        actChassis = CHASSIS_FREE;
+        assert(chassis_update(&c, clock_tick) && !hold_active && !auto_hold_active && auto_hold_cycles == 0U);
+        /* 重新在 FREE_UNLIMITED 切入后验证失联无缝衔接与非零摇杆零延迟退出。 */
+        actChassis = CHASSIS_FREE_UNLIMITED;
+        for (unsigned i = 0; i < 4; i++) motor_state[i].raw.Speed = 0;
+        for (unsigned n = 0; n < auto_hold_confirm_limit; n++)
+            assert(chassis_update(&c, clock_tick));
+        assert(hold_active && auto_hold_active);
+        const int32_t auto_origin2 = hold_position[0];
+        motor_state[0].raw.Angle += 1000;
+        /* 自动驻车期间遥控失联应无缝保持同一锁定位置并转为显式失联 HOLD。 */
+        c.remote_lost = true;
+        assert(chassis_update(&c, clock_tick) && hold_active && !auto_hold_active
+            && hold_position[0] == auto_origin2 && sent_output[0] < 0.0f);
+        c.remote_lost = false;
+        /* 摇杆非零当拍立即无延迟退出 HOLD 并输出驱动力矩。 */
+        for (unsigned i = 0; i < 4; i++) motor_state[i].raw.Speed = 0;
+        c.stick_x = 0.2f;
+        assert(chassis_update(&c, clock_tick) && !hold_active && !auto_hold_active
+            && auto_hold_cycles == 0U && !zero_output());
+        /* 编码器单圈值非法时不进入自动驻车，避免误触发 HOLD 零输出关断。 */
+        c.stick_x = 0.0f;
+        motor_state[0].raw.MchanicalAngle = 8192;
+        for (unsigned n = 0; n < auto_hold_confirm_limit + 5U; n++)
+            assert(chassis_update(&c, clock_tick) && !hold_active && !auto_hold_active);
+    }
+    puts("AUTO-HOLD: 仅 FREE_UNLIMITED 生效、限制功率 FREE 不自动驻车、滞回抗扰、失联无缝衔接与非零零延迟退出，通过");
     /* 引用基础用例，避免其桩被编译器判为未使用；基础整链另由原脚本运行。 */
     (void)regression_main;
     puts("边界: CAN 提交为桩，位置反馈由注入提供；真实驻车、滑移、发热与实时性未验证");

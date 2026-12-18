@@ -5,6 +5,7 @@
 #include "chassis_power_config.h"
 #include "pid.h"
 
+_Static_assert(CHASSIS_POWER_K1 > 0.0f && CHASSIS_POWER_K2 >= 0.0f && CHASSIS_POWER_NO_LOAD_W >= 0.0f, "功率模型系数配置非法");
 _Static_assert(CHASSIS_POWER_BUFFER_LIMIT_J > 0.0f, "虚拟缓冲能量上限须大于 0");
 _Static_assert(CHASSIS_SUPERCAP_BOOST_FULL_ENERGY > CHASSIS_SUPERCAP_BOOST_START_ENERGY, "超电全开阈值须大于起始阈值");
 _Static_assert(CHASSIS_MOTOR_TEMP_CUTOFF_C > CHASSIS_MOTOR_TEMP_DERATE_START_C, "电机温度截止阈值须大于起始降额阈值");
@@ -29,7 +30,7 @@ float chassis_power_limit(bool power_unlimited, bool boost, const chassis_feedba
 {
     float power_limit_w = feedback->referee_online ? feedback->power_limit_w : CHASSIS_POWER_OFFLINE_LIMIT_W;
 
-    /* boost：有请求且电容允许放电（在线且无错误）时，额外功率随电量在起始与全开阈值之间线性放开，
+    /* boost：有请求且电容在线、无错误且 AB 输出已开启时，额外功率随电量在起始与全开阈值之间线性放开，
      * 电量不足时回落为基础上限；裁判离线不影响 boost。 */
     if (boost && feedback->supercap_enabled)
     {

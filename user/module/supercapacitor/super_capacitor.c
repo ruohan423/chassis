@@ -9,7 +9,9 @@
 
 static supercap_data_t capacitor_data;
 static uint32_t last_rx_tick;
+static uint32_t legacy_rx_tick;
 static bool has_rx;
+static bool has_legacy_rx;
 
 void supercap_update_status(const uint8_t *data)
 {
@@ -20,9 +22,21 @@ void supercap_update_status(const uint8_t *data)
     capacitor_data.chassis_limit_w = (uint16_t)data[5] | ((uint16_t)data[6] << 8U);
     capacitor_data.cap_energy = data[7];
     capacitor_data.status_code = data[0];
-    capacitor_data.error = data[0] != 0U;
+    capacitor_data.error = (data[0] & SUPERCAP_ERROR_MASK) != 0U;
+    capacitor_data.output_on = (data[0] & SUPERCAP_OUTPUT_AB) != 0U;
+    capacitor_data.rx_seq++;
     last_rx_tick = tick;
     has_rx = true;
+    has_legacy_rx = false;
+    taskEXIT_CRITICAL_FROM_ISR(saved_mask);
+}
+
+void supercap_mark_legacy(void)
+{
+    const uint32_t tick = osKernelGetTickCount();
+    const UBaseType_t saved_mask = taskENTER_CRITICAL_FROM_ISR();
+    legacy_rx_tick = tick;
+    has_legacy_rx = true;
     taskEXIT_CRITICAL_FROM_ISR(saved_mask);
 }
 
@@ -31,7 +45,10 @@ void supercap_get_data(supercap_data_t *data)
     taskENTER_CRITICAL();
     const uint32_t now_tick = osKernelGetTickCount();
     *data = capacitor_data;
+    data->rx_tick = last_rx_tick;
     data->online = has_rx && now_tick - last_rx_tick <= SUPER_CAPACITOR_LINK_TIMEOUT_MS;
+    data->legacy_seen = !data->online && has_legacy_rx
+        && now_tick - legacy_rx_tick <= SUPER_CAPACITOR_LINK_TIMEOUT_MS;
     taskEXIT_CRITICAL();
 }
 

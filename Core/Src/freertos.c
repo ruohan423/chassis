@@ -52,7 +52,7 @@ osThreadId_t ins_taskHandle;
 const osThreadAttr_t ins_task_attributes = {
   .name = "ins_task",
   .stack_size = 512 * 4,
-  .priority = (osPriority_t) osPriorityNormal,
+  .priority = (osPriority_t) osPriorityHigh,
 };
 /* Definitions for remote_task */
 osThreadId_t remote_taskHandle;

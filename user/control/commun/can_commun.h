@@ -6,7 +6,7 @@
 
 /* CAN2 板间通信，协议定义见 can.md 与 COMMUN_PROTOCOL.md。 */
 #define CAN_COMMUN_REMOTE_ID                  0x311U  /* 底盘 → 云台：遥控器帧 */
-#define CAN_COMMUN_IMU_ID                     0x312U  /* 底盘 → 云台：姿态与热量帧 */
+#define CAN_COMMUN_IMU_ID                     0x312U  /* 底盘 → 云台：本地角速度、热量与弹速帧 */
 #define CAN_COMMUN_GIMBAL_ACTIVE_ID           0x313U  /* 底盘 → 云台：云台指令帧 */
 #define CAN_COMMUN_RADAR_ID                   0x314U  /* 底盘 → 云台：雷达航向转发帧 */
 #define CAN_COMMUN_GIMBAL_FEEDBACK_ID         0x320U  /* 云台 → 底盘：状态反馈帧 */
@@ -20,6 +20,7 @@
 #define CAN_COMMUN_OFFLINE_COLOR              1U      /* 裁判 0x0201 从未收到过有效数据时使用的己方颜色：0 红 / 1 蓝 */
 
 #define CAN_COMMUN_ANGLE_LSB_RAD              0.0001f /* 角度量化单位，rad/LSB */
+#define CAN_COMMUN_YAW_RATE_LSB_RAD_S         0.001f  /* 底盘偏航角速度量化单位，rad/s/LSB（int16 覆盖 ±32.767 rad/s） */
 #define CAN_COMMUN_BULLET_SPEED_LSB_M_S       0.01f   /* 弹速量化单位，m/s/LSB */
 #define CAN_COMMUN_GIMBAL_TIMEOUT_MS          20U     /* 0x320 反馈超时，ms */
 #define CAN_COMMUN_GIMBAL_ACTIVE_TIMEOUT_MS   200U    /* 上位机云台指令超时，ms */

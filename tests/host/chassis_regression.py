@@ -61,7 +61,7 @@ imu_data_t imu_data;
 world_heading_t world_heading_data;
 typedef struct { uint32_t tick; bool online, angle_valid; float yaw_angle_rad; } gimbal_data_t;
 static gimbal_data_t gimbal_data;
-typedef struct { bool online, error; float chassis_power_w; uint8_t cap_energy; } supercap_data_t;
+typedef struct { bool online, error, output_on; float chassis_power_w; uint8_t cap_energy; } supercap_data_t;
 static void supercap_get_data(supercap_data_t *out) { memset(out, 0, sizeof(*out)); }
 static struct { struct { unsigned chassis_power_limit; } robot_status;
 struct { unsigned buffer_energy; } power_heat; } judge_data;
@@ -103,7 +103,8 @@ static void osDelayUntil(uint32_t next);
 static void osDelay(uint32_t ticks);
 '''
 controller = '#include "' + str(ROOT / 'user/control/chassis/chassis.c') + '"\n'
-functions = extract('user/control/heading/world_heading.c', 'bool imu_is_fresh(uint32_t now_tick)')
+functions = (extract('user/control/heading/world_heading.c', 'bool imu_is_fresh(uint32_t now_tick)')
+    + extract('user/control/heading/world_heading.c', 'bool world_heading_is_fresh(uint32_t now_tick)'))
 functions += extract('user/control/chassis/chassis_port.c',
                      'void chassis_port_feedback(uint32_t tick, bool use_world_heading, chassis_feedback_t *feedback)')
 functions += ''.join(extract('user/module/watchdog/watchdog.c', signature) for signature in [
@@ -121,6 +122,7 @@ static bool zero_output(void)
 static void refresh_sources(uint32_t tick)
 {
     clock_tick = tick; imu_data.tick = tick; imu_data.valid = true;
+    world_heading_data.tick = tick;
     for (unsigned i = 0; i < 4; i++) motor_state[i].feedback_tick = tick;
 }
 static void osDelayUntil(uint32_t next)
@@ -179,18 +181,22 @@ int main(void)
     assert(fabsf(min_spin - 0.3f * CHASSIS_MAX_ANGULAR_RAD_S) < 0.02f);
     assert(fabsf(max_spin - 0.6f * CHASSIS_MAX_ANGULAR_RAD_S) < 0.02f);
     imu_data.yaw_rate = 0.0f;
-    /* IMU过期：仅两种直控不依赖IMU；世界系SPIN/AUTO及原跟随档的变速小陀螺停止目标。 */
-    clock_tick = 100;
+    /* 本地 IMU 过期但世界航向仍新鲜：AUTO 照常运行（不因本地 IMU 异常拉停），遥控世界系停止。 */
+    clock_tick = 100; world_heading_data.tick = 50;
     for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); i++)
     {
         actChassis = modes[i]; chassis_port_feedback(100, actChassis == CHASSIS_AUTO, &f);
         assert(!f.imu_valid); resolve_target(actChassis, &c, &f, &target);
-        bool dependent = actChassis == CHASSIS_FOLLOW_UNLIMITED || actChassis == CHASSIS_SPIN
-            || actChassis == CHASSIS_SPIN_UNLIMITED || actChassis == CHASSIS_AUTO;
-        assert(dependent ? target.vx == 0 && target.wz == 0 : target.vx > 0);
+        bool stopped = actChassis == CHASSIS_FOLLOW_UNLIMITED || actChassis == CHASSIS_SPIN
+            || actChassis == CHASSIS_SPIN_UNLIMITED;
+        assert(stopped ? target.vx == 0 && target.wz == 0 : target.vx > 0);
         for (unsigned j = 0; j < 4; j++) motor_state[j].feedback_tick = 100;
-        assert(chassis_update(&c, 100)); assert(zero_output() == dependent);
+        assert(chassis_update(&c, 100)); assert(zero_output() == stopped);
     }
+    /* 世界航向也过期（100 ms）后，AUTO 安全停止。 */
+    clock_tick = 150; actChassis = CHASSIS_AUTO;
+    for (unsigned j = 0; j < 4; j++) motor_state[j].feedback_tick = 150;
+    assert(chassis_update(&c, 150) && zero_output());
     /* 刚恢复的IMU但未完成世界系对齐：AUTO保持停止，重新对齐即恢复。 */
     refresh_sources(101); actChassis = CHASSIS_AUTO; world_heading_data.aligned = false;
     assert(chassis_update(&c, 101) && zero_output());
