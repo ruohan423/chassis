@@ -113,7 +113,7 @@ static vqf_state_t state;
 
 static void init_params(void)
 {
-    params.tauAcc = 9.0f;
+    params.tauAcc = 3.0f;
     params.tauMag = 9.0f;
     params.motionBiasEstEnabled = true;
     params.restBiasEstEnabled = true;
