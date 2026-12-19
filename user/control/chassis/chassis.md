@@ -197,7 +197,7 @@ mode + command + feedback
 - 电机轮序、方向与电流换算：`chassis_port_config.h`、`chassis_port.h`
 - 功率模型、虚拟缓冲与超电策略：`chassis_power_config.h`、`chassis_power.h`、[supercap_power.md](../../../docs/chassis/supercap_power.md)
 - 上位机 `0x1002` 控制帧协议：[UART_COMMUN_USAGE.md](../commun/UART_COMMUN_USAGE.md)、[COMMUN_PROTOCOL.md](../commun/COMMUN_PROTOCOL.md)
-- 融合系统世界航向（`W` 系）方案：[imu_fusion_heading_plan.md](../heading/imu_fusion_heading_plan.md)；本地 IMU 方案：[local_imu_solution.md](../imu/local_imu_solution.md)
+- 融合系统世界航向（`W` 系）方案：[imu_fusion_heading_plan.md](../../../docs/imu_fusion_heading_plan.md)；本地 IMU 方案：[local_imu_solution.md](../../../docs/local_imu_solution.md)
 
 ## 7. 上车前待确认与未接线项
 

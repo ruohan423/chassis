@@ -3,7 +3,7 @@
 
 #include <stdbool.h>
 
-/* 软件看门狗管理，超时策略详见 README.md。 */
+/* 软件看门狗管理，超时策略详见 SUPER_CAPACITOR.md。 */
 typedef enum
 {
     WATCH_REMOTE = 0, /* 遥控链路，Remote_Task 喂狗 */

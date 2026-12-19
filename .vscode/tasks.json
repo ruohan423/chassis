@@ -1,0 +1,113 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Power ID: 1. 启动标定后台服务",
+            "type": "shell",
+            "command": "python3",
+            "args": [
+                "tools/chassis_power_id_studio.py",
+                "--dir",
+                "power_id_logs",
+                "--port",
+                "8765"
+            ],
+            "isBackground": true,
+            "problemMatcher": {
+                "owner": "power-id-studio",
+                "pattern": {
+                    "regexp": "^$"
+                },
+                "background": {
+                    "activeOnStart": true,
+                    "beginsPattern": "^$",
+                    "endsPattern": "POWER_ID_STUDIO_READY"
+                }
+            },
+            "presentation": {
+                "reveal": "silent",
+                "panel": "dedicated",
+                "clear": false
+            },
+            "group": {
+                "kind": "test",
+                "isDefault": true
+            }
+        },
+        {
+            "label": "Power ID: 在 VS Code 内打开可视化工作台",
+            "dependsOn": [
+                "Power ID: 1. 启动标定后台服务"
+            ],
+            "type": "shell",
+            "command": "echo",
+            "args": [
+                "${input:openPowerIdSimpleBrowser}"
+            ],
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "never",
+                "close": true
+            }
+        },
+        {
+            "label": "Thermal ID: 1. 启动温漂标定后台服务",
+            "type": "shell",
+            "command": "python3",
+            "args": [
+                "tools/imu_thermal_id_studio.py",
+                "--dir",
+                "thermal_id_logs",
+                "--port",
+                "8766"
+            ],
+            "isBackground": true,
+            "problemMatcher": {
+                "owner": "thermal-id-studio",
+                "pattern": {
+                    "regexp": "^$"
+                },
+                "background": {
+                    "activeOnStart": true,
+                    "beginsPattern": "^$",
+                    "endsPattern": "THERMAL_ID_STUDIO_READY"
+                }
+            },
+            "presentation": {
+                "reveal": "silent",
+                "panel": "dedicated",
+                "clear": false
+            }
+        },
+        {
+            "label": "Thermal ID: 在 VS Code 内打开温漂标定工作台",
+            "dependsOn": [
+                "Thermal ID: 1. 启动温漂标定后台服务"
+            ],
+            "type": "shell",
+            "command": "echo",
+            "args": [
+                "${input:openThermalIdSimpleBrowser}"
+            ],
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "never",
+                "close": true
+            }
+        }
+    ],
+    "inputs": [
+        {
+            "id": "openPowerIdSimpleBrowser",
+            "type": "command",
+            "command": "simpleBrowser.show",
+            "args": "http://127.0.0.1:8765"
+        },
+        {
+            "id": "openThermalIdSimpleBrowser",
+            "type": "command",
+            "command": "simpleBrowser.show",
+            "args": "http://127.0.0.1:8766"
+        }
+    ]
+}
